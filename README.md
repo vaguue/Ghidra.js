@@ -24,7 +24,22 @@ In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra start
 /plugin install ghidra-js --marketplace vaguue/Ghidra.js
 ```
 
-It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI, and Ghidra saves the program when the session closes.
+It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI. Its tools:
+
+- `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
+- `ghidra_eval` runs JavaScript against it. Each call is one transaction: kept when it returns, rolled back when it throws.
+- `ghidra_commit` saves and checks the changes in with a message, so the project keeps a history of what the agent did. The first commit adds the program to version control.
+- `ghidra_update` and `ghidra_status` show and bring in what other agents committed.
+- `ghidra_close` ends the session; uncommitted changes stay in the agent's checkout.
+
+#### Several agents on one Ghidra Server
+Point the project at a repository (`npx ghidra.js config project ghidra://server:13100/my-repo`) and start each agent with its own Ghidra Server user in its environment:
+
+```bash
+GHIDRA_SERVER_USER=agent-1 GHIDRA_SERVER_PASSWORD_FILE=~/.ghidra/agent-1.pw claude
+```
+
+`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Each agent gets its own working project under the plugin's data folder and a normal (non-exclusive) checkout, so agents work on the same program at once, under different users or the same one. When another agent committed first, `ghidra_commit` takes the newer version and replays the agent's own changes onto it before checking in, because Ghidra cannot merge without its GUI; a change that no longer applies is reported as a conflict, and the previous local copy is kept as a `.keep` file. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
 
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed
@@ -91,6 +106,12 @@ npx ghidra.js import ./target.bin --commit "initial import"
 npx ghidra.js run analyze.ts target.bin
 ```
 Connection flags (`--connect <user>`, `--password`, `--keystore <path>`) are also available per-command.
+
+Without a terminal, for example from an agent, give the user and password in the environment: `GHIDRA_SERVER_USER`, and `GHIDRA_SERVER_PASSWORD` or `GHIDRA_SERVER_PASSWORD_FILE`. The password is then written to `analyzeHeadless -p` for you.
+
+`run` on a `ghidra://` project needs an exclusive checkout, which fails while someone else has the program checked out. Add `--read-only` to run a script that only reads: it needs no checkout and sees the latest checked-in version.
+
+Recent JDK updates verify the host name of the Ghidra Server's TLS certificate, which a server's self-signed certificate (`CN=GhidraServer`) fails. The CLI and the plugin therefore start Ghidra with `-Djdk.rmi.ssl.client.enableEndpointIdentification=false`; set `GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK=1` to keep the check, for a server with a certificate that matches its name.
 
 ## Writing scripts in TypeScript inside Ghidra
 When running scripts through Ghidra's own Script Manager (not the CLI), there is no build step, so TypeScript must be compiled to JavaScript first. The [`@types/ghidra.js`](#typescript) typings work the same in either case.

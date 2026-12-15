@@ -31,9 +31,9 @@ GUI instead, add the script's folder in the Script Manager and double-click it.
 
 ## Live session (Claude Code plugin)
 
-When the `ghidra_open`, `ghidra_eval` and `ghidra_close` tools are available (the
-`ghidra-js` Claude Code plugin), prefer them to `run` for exploring: Ghidra starts once
-and keeps the program open, so each call answers in milliseconds instead of seconds.
+When the `ghidra_*` tools are available (the `ghidra-js` Claude Code plugin), prefer them
+to `run`: Ghidra starts once and keeps the program open, so each call answers in
+milliseconds instead of seconds.
 
 1. `ghidra_open` with the binary's path. A file not yet in the project is imported and
    auto-analyzed first; later opens take a few seconds.
@@ -42,17 +42,38 @@ and keeps the program open, so each call answers in milliseconds instead of seco
    - Anything else is the body of an async function: use `return` and `await`.
    - `const`/`let` do not survive the call. Keep what later calls need on `$`, for example
      `$.decomp` for an opened `DecompInterface`. `$._` holds the last result.
+   - Each call is one transaction: its changes are kept when it returns and rolled back
+     when it throws. Do not call `startTransaction` yourself.
    - A call that takes longer than its `timeout_ms` keeps running; its promise is in
      `$.pending`. A synchronous loop that never ends cannot be interrupted: the session is
-     killed and its unsaved changes are lost.
+     killed and changes not saved are lost.
    - Return small, filtered results: names, counts, one function's code. Never dump every
      function or the whole listing.
-3. `ghidra_close` when done. Ghidra saves the program then.
+3. `ghidra_commit` with a message after each coherent piece of work ("renamed the
+   parser functions", "typed the config struct"). The first commit adds the file to
+   version control. `ghidra_close` saves without committing.
 
-The whole session runs inside the one transaction Ghidra opens for a script. Change the
-program directly, without `startTransaction`. Never end a transaction with `commit=false`:
-that marks the session's transaction aborted and every change since `ghidra_open` is
-discarded on close (the tools warn when it happens).
+After `ghidra_commit` or `ghidra_update` the program is reopened and `$` is cleared:
+create a decompiler and other helpers again.
+
+### Working with other agents on a Ghidra Server
+
+With a `ghidra://host[:port]/repository` project, each agent works in its own checkout
+under its own Ghidra Server user, taken from the environment Claude Code was started with
+(`GHIDRA_SERVER_USER`, `GHIDRA_SERVER_PASSWORD_FILE` or `GHIDRA_SERVER_PASSWORD`). Never
+ask for a password in the chat and never put one in a tool call.
+
+- `ghidra_status` shows newer versions others committed (with their messages), who else
+  has the program checked out, and how many of your changes are not committed.
+- `ghidra_update` brings in what others committed.
+- If someone committed first, `ghidra_commit` pulls their version and replays your
+  changes onto it. For that, write each change so it can run again on its own: look the
+  target up by address inside the same call, do not rely on objects kept on `$`, and do
+  not use `await` in a call that changes the program.
+- A change that no longer applies (the function was removed, the address is now data) is
+  reported as a conflict and the commit stops. Look at what the other agent did, redo
+  what still makes sense, and commit again. Your previous local copy stays in the project
+  as a `.keep` file.
 
 ## The scripting environment
 
@@ -77,8 +98,14 @@ decompiler.openProgram(currentProgram);
 
 ## Making changes: transactions
 
-Reads need no ceremony, but **any modification** (renames, comments, data types, patches)
-must be wrapped in a Ghidra transaction, or it will throw:
+A script (Script Manager or `ghidra.js run`) already runs inside a transaction Ghidra
+opens around it, so changes (renames, comments, data types, patches) work directly and are
+kept when the script ends. Code typed into the interactive console has no such
+transaction: wrap changes there.
+
+Inside a script, never end a transaction with `commit=false`: it aborts the script's own
+transaction too, and every change the script made is discarded. To undo on failure, let
+the script throw instead.
 
 ```javascript
 const id = currentProgram.startTransaction('Rename main');

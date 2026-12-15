@@ -9,10 +9,13 @@
     "scripts/project.js",
     "scripts/docs.js",
     "scripts/sys.js",
+    "plugin/mcp.js",
+    "plugin/session.js",
     "README.md"
   ],
   "bin": {
-    "ghidra.js": "scripts/runner.js"
+    "ghidra.js": "scripts/runner.js",
+    "ghidra.js-mcp": "plugin/mcp.js"
   },
   "scripts": {
     "install": "node scripts/install.js",

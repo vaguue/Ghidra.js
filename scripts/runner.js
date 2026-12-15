@@ -13,6 +13,8 @@ const {
   resolveProject,
   projectArgs,
   connectionArgs,
+  serverPassword,
+  headlessEnv,
   resolveProgram,
   analyzeHeadlessPath,
 } = require('./project');
@@ -22,10 +24,20 @@ function fail(msg) {
   process.exit(1);
 };
 
+// With -p and a password from the environment, the password is written to
+// analyzeHeadless's standard input; otherwise it prompts on the terminal.
 function runHeadless(bin, args) {
   console.log(`[*] ${path.basename(bin)} ${args.join(' ')}`);
+  const password = args.includes('-p') ? serverPassword() : null;
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { stdio: 'inherit' });
+    const child = spawn(bin, args, {
+      stdio: [password === null ? 'inherit' : 'pipe', 'inherit', 'inherit'],
+      env: headlessEnv(),
+    });
+    if (password !== null) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(`${password}\n`);
+    }
     child.on('error', (err) => fail(`failed to launch analyzeHeadless: ${err.message}`));
     child.on('close', (code) => resolve(code ?? 1));
   });
@@ -98,6 +110,7 @@ async function runCmd(argv) {
     ...projectArgs(proj, folder),
     '-process', programName,
     '-noanalysis',
+    ...(argv.readOnly ? ['-readOnly'] : []),
     ...connectionArgs(proj),
     '-scriptPath', built.dir,
     '-postScript', built.file, ...(argv.scriptArgs || []),
@@ -211,7 +224,12 @@ yargs(hideBin(process.argv))
       .positional('script', { type: 'string', describe: 'JavaScript/TypeScript script to run' })
       .positional('binary', { type: 'string', describe: 'Imported program (name, in-project path, or source file)' })
       .positional('scriptArgs', { type: 'string', describe: 'Arguments passed to the script' })
-      .option('folder', { type: 'string', describe: 'In-project folder holding the program' }),
+      .option('folder', { type: 'string', describe: 'In-project folder holding the program' })
+      .option('read-only', {
+        type: 'boolean',
+        default: false,
+        describe: 'Do not save changes. On a ghidra:// project this needs no checkout, so it works while others have the program checked out',
+      }),
     runCmd,
   )
   .command(

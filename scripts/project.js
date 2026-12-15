@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs/promises');
+const { readFileSync } = require('fs');
 
 const { exists } = require('./sys');
 const { getGhidraDir } = require('./search');
@@ -32,9 +33,9 @@ async function resolveProject(argv) {
   } catch {}
   const cfg = pkg.ghidra || {};
 
-  const connect = argv.connect || cfg.connect;
+  const connect = argv.connect || process.env.GHIDRA_SERVER_USER || cfg.connect;
   const keystore = argv.keystore || cfg.keystore;
-  const password = Boolean(argv.password);
+  const password = Boolean(argv.password) || serverPassword() !== null;
 
   // Default: a project named after the package, in the package's directory.
   const projectRef = argv.project || cfg.project ||
@@ -58,6 +59,36 @@ async function resolveProject(argv) {
 function projectArgs(proj, folder) {
   const sub = folder ? '/' + String(folder).replace(/^\/+/, '') : '';
   return proj.remote ? [proj.url + sub] : [proj.projectDir, proj.projectName + sub];
+};
+
+// A Ghidra Server password given to this process, for -p without a terminal:
+// GHIDRA_SERVER_PASSWORD, or the first line of GHIDRA_SERVER_PASSWORD_FILE.
+function serverPassword() {
+  if (process.env.GHIDRA_SERVER_PASSWORD) {
+    return process.env.GHIDRA_SERVER_PASSWORD;
+  }
+  const file = process.env.GHIDRA_SERVER_PASSWORD_FILE;
+  if (!file) {
+    return null;
+  }
+  try {
+    return readFileSync(file, 'utf8').split(/\r?\n/)[0];
+  }
+  catch (err) {
+    throw new Error(`Could not read GHIDRA_SERVER_PASSWORD_FILE (${file}): ${err.message}`);
+  }
+};
+
+// Recent JDKs check the host name of RMI-over-TLS servers, which fails for the
+// self-signed certificate a Ghidra Server generates (CN=GhidraServer).
+const RMI_ENDPOINT_FLAG = '-Djdk.rmi.ssl.client.enableEndpointIdentification=false';
+
+function headlessEnv() {
+  const env = { ...process.env };
+  if (!process.env.GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK) {
+    env.JAVA_TOOL_OPTIONS = `${env.JAVA_TOOL_OPTIONS || ''} ${RMI_ENDPOINT_FLAG}`.trim();
+  }
+  return env;
 };
 
 function connectionArgs(proj) {
@@ -90,6 +121,8 @@ async function analyzeHeadlessPath() {
 };
 
 module.exports = {
+  serverPassword,
+  headlessEnv,
   findPackageRoot,
   sanitizeName,
   resolveProject,
