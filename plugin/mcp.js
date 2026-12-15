@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // MCP server of the Ghidra.js Claude Code plugin. No dependencies: it speaks
 // JSON-RPC over stdio itself and runs one live Ghidra session
-// (plugin/session.js inside analyzeHeadless) on a project, so programs stay
-// open between tool calls.
+// (plugin/session.js inside analyzeHeadless) on the project ghidra.js uses,
+// a local one or a ghidra:// repository, so programs stay open between calls.
 //
 // Ghidra Server credentials come from this process's environment only, so
 // each agent can run under its own user:
@@ -30,13 +30,10 @@ const {
 const isWindows = process.platform === 'win32';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const LOG_TAIL_LINES = 40;
-const DEFAULT_SERVER_PORT = 13100;
 
 if (process.env.CLAUDE_PROJECT_DIR) {
   process.chdir(process.env.CLAUDE_PROJECT_DIR);
 }
-
-const dataDir = process.env.GHIDRAJS_DATA || path.join(os.homedir(), '.ghidra-js');
 
 class ToolError extends Error {}
 
@@ -56,17 +53,6 @@ async function credentials(configuredUser = null) {
 
 // ---- where the session runs ----
 
-const sanitize = (text) => String(text).replace(/[^A-Za-z0-9_.-]/g, '_');
-
-function parseServerUrl(url) {
-  const match = String(url).match(/^ghidra:\/\/([^/:]+)(?::(\d+))?\/([^/]+)(\/.*)?$/i);
-  if (!match) {
-    throw new ToolError(`Not a Ghidra Server repository URL: ${url} (expected ghidra://host[:port]/repository)`);
-  }
-  const [, host, port, repository, folder] = match;
-  return { host, port: Number(port || DEFAULT_SERVER_PORT), repository, folder: (folder || '').replace(/\/+$/, '') };
-}
-
 const isAlive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -77,32 +63,16 @@ const isAlive = (pid) => {
   }
 };
 
-// A working project for one user of one repository. Two agents with the same
-// user get different slots, because a Ghidra project can be open once.
-async function claimWorkingProject(server, user) {
-  const base = path.join(dataDir, 'work', sanitize(`${server.host}_${server.port}_${server.repository}`));
-  await fsp.mkdir(base, { recursive: true });
-  for (let slot = 1; slot < 100; slot++) {
-    const projectName = sanitize(slot === 1 ? user : `${user}-${slot}`);
-    const lockFile = path.join(base, `${projectName}.mcp-lock`);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await fsp.writeFile(lockFile, String(process.pid), { flag: 'wx' });
-        return { projectDir: base, projectName, lockFile };
-      }
-      catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-      }
-      const holder = Number(await fsp.readFile(lockFile, 'utf8').catch(() => '0'));
-      if (holder === process.pid) {
-        return { projectDir: base, projectName, lockFile };
-      }
-      if (holder > 0 && isAlive(holder)) break;
-      await fsp.rm(lockFile, { force: true });
-    }
+// ghidra://host[:port]/repository[/folder] -> the repository URL and folder.
+function splitServerUrl(url) {
+  const match = String(url).match(/^(ghidra:\/\/[^/]+\/[^/]+)(\/.*)?$/i);
+  if (!match) {
+    throw new ToolError(`Not a Ghidra Server repository URL: ${url} (expected ghidra://host[:port]/repository)`);
   }
-  throw new ToolError('No free working project slot');
+  return { repository: match[1], folder: (match[2] || '').replace(/^\/+|\/+$/g, '') };
 }
+
+const joinFolder = (...parts) => parts.filter(Boolean).map((part) => String(part).replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/');
 
 async function resolveTarget({ binary, project, folder }) {
   const resolved = await resolveProject({ project });
@@ -113,17 +83,16 @@ async function resolveTarget({ binary, project, folder }) {
   if (!resolved.remote) {
     return {
       key: `local:${resolved.projectDir}/${resolved.projectName}`,
-      projectDir: resolved.projectDir,
-      projectName: resolved.projectName,
-      server: null,
+      server: false,
+      location: [resolved.projectDir, resolved.projectName],
+      folder: joinFolder(where.folder),
       user: resolved.connect || null,
-      folder: where.folder,
       programName: where.programName,
       binaryPath: isFile ? binaryPath : null,
     };
   }
 
-  const server = parseServerUrl(resolved.url);
+  const { repository, folder: urlFolder } = splitServerUrl(resolved.url);
   const { user } = await credentials(resolved.connect);
   if (!user) {
     throw new ToolError(
@@ -132,10 +101,12 @@ async function resolveTarget({ binary, project, folder }) {
     );
   }
   return {
-    key: `server:${server.host}:${server.port}/${server.repository}@${user}`,
-    server,
+    key: `server:${repository}@${user}`,
+    server: true,
+    repository,
+    location: [repository],
+    folder: joinFolder(urlFolder, where.folder),
     user,
-    folder: where.folder || server.folder.replace(/^\//, ''),
     programName: where.programName,
     binaryPath: isFile ? binaryPath : null,
   };
@@ -169,10 +140,13 @@ const explain = (tail) => {
   return tail;
 };
 
-async function headless({ projectDir, projectName, folder, user: configuredUser, args, logFile }) {
+// location: [project directory, project name] or [ghidra:// URL], with an
+// in-project folder appended to the last part when given.
+async function headless({ location, folder, user: configuredUser, args, logFile }) {
   const { user, password } = await credentials(configuredUser);
-  const inFolder = folder ? `/${String(folder).replace(/^\/+|\/+$/g, '')}` : '';
-  const fullArgs = [projectDir, `${projectName}${inFolder}`, ...args];
+  const where = [...location];
+  if (folder) where[where.length - 1] = `${where[where.length - 1]}/${folder}`;
+  const fullArgs = [...where, ...args];
   if (user) fullArgs.push('-connect', user);
   if (password !== null) fullArgs.push('-p');
 
@@ -258,20 +232,18 @@ const connect = (socketPath) => new Promise((resolve, reject) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function startSession(project, timeoutMs) {
+async function startSession(target, timeoutMs) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ghidrajs-'));
   const logFile = path.join(dir, 'ghidra.log');
   const socketPath = socketPathIn(dir);
   const state = await headless({
-    ...project,
+    location: target.location,
+    user: target.user,
     args: ['-scriptPath', __dirname, '-postScript', 'session.js', socketPath],
     logFile,
   });
-  Object.assign(state, { dir, logFile, socketPath, project, nextId: 1, pending: new Map() });
+  Object.assign(state, { dir, logFile, socketPath, target, nextId: 1, pending: new Map() });
   await fsp.writeFile(path.join(dir, 'session.pid'), String(state.child.pid));
-  if (project.lockFile) {
-    await fsp.writeFile(project.lockFile, String(state.child.pid));
-  }
 
   const deadline = Date.now() + timeoutMs;
   let socket = null;
@@ -335,7 +307,7 @@ function request(state, message, timeoutMs) {
   });
 }
 
-async function closeSession(state, { keepLock = false, timeoutMs = 300000 } = {}) {
+async function closeSession(state, timeoutMs = 300000) {
   if (!state.exited) {
     try {
       await request(state, { op: 'close' }, 120000);
@@ -353,10 +325,6 @@ async function closeSession(state, { keepLock = false, timeoutMs = 300000 } = {}
     }
   }
   await fsp.rm(state.dir, { recursive: true, force: true }).catch(() => {});
-  if (state.project.lockFile) {
-    if (keepLock) await fsp.writeFile(state.project.lockFile, String(process.pid)).catch(() => {});
-    else await fsp.rm(state.project.lockFile, { force: true }).catch(() => {});
-  }
   return state.exitCode === 0 ? null : `Ghidra exited with code ${state.exitCode}:\n${await tailOf(state.logFile)}`;
 }
 
@@ -373,6 +341,7 @@ const formatReply = (reply) => {
   if (reply.output) parts.push(`console:\n${reply.output}`);
   if (reply.ok) parts.push(parts.length > 0 ? `result:\n${reply.result}` : reply.result);
   else parts.push(`error:\n${reply.error}`);
+  if (reply.notes && reply.notes.length > 0) parts.push(reply.notes.join('\n'));
   return parts.join('\n\n');
 };
 
@@ -388,7 +357,7 @@ async function operation(message, timeoutMs = 600000) {
     session = null;
     throw new ToolError(
       'The session stopped answering (likely a synchronous loop that never ends) and was killed. ' +
-      'Changes not saved or committed are lost; call ghidra_open to start again.'
+      'Nothing from the unfinished call was committed; call ghidra_open to start again.'
     );
   }
   if (!reply.ok) throw new ToolError(formatReply(reply));
@@ -403,91 +372,60 @@ async function sessionResult(message) {
 
 // ---- opening a program ----
 
-async function prepareProject(target) {
-  if (target.server === null) {
-    return { projectDir: target.projectDir, projectName: target.projectName, user: target.user, lockFile: null };
-  }
-  const project = { ...await claimWorkingProject(target.server, target.user), user: target.user };
-  const gpr = path.join(project.projectDir, `${project.projectName}.gpr`);
-  if (!await exists(gpr)) {
-    const { server } = target;
-    const result = await runOnce(project, ['-scriptPath', __dirname, '-postScript', 'session.js',
-      'bootstrap', server.host, String(server.port), server.repository], 300000);
-    if (!result.log.includes('bootstrap done')) {
-      await fsp.rm(path.join(project.projectDir, `${project.projectName}.rep`), { recursive: true, force: true });
-      await fsp.rm(gpr, { force: true });
-      await fsp.rm(project.lockFile, { force: true });
-      throw new ToolError(`Could not connect to ${server.host}:${server.port}/${server.repository}:\n${explain(tailLines(result.log))}`);
-    }
-  }
-  return project;
-}
+const programPath = (target) => `/${joinFolder(target.folder, target.programName)}`;
 
-const programPath = (target) =>
-  `${target.folder ? '/' + String(target.folder).replace(/^\/+|\/+$/g, '') : ''}/${target.programName}`;
+async function importFile(target, timeoutMs, analyze) {
+  const args = ['-import', target.binaryPath];
+  if (analyze === false) args.push('-noanalysis');
+  if (target.server) args.push('-commit', `Import ${path.basename(target.binaryPath)}`);
+  const result = await runOnce({ location: target.location, folder: target.folder, user: target.user }, args, timeoutMs);
+  if (!/Import succeeded/.test(result.log)) {
+    throw new ToolError(`Import of ${target.binaryPath} failed:\n${explain(tailLines(result.log))}`);
+  }
+}
 
 async function openProgram(args) {
   const target = await resolveTarget(args);
   const timeoutMs = (args.timeout_s || 1800) * 1000;
+  const pathname = programPath(target);
+  let imported = false;
 
   if (session !== null && (session.exited || session.target.key !== target.key)) {
     if (!session.exited) await closeSession(session);
     session = null;
   }
 
-  let imported = false;
-  const pathname = programPath(target);
-
-  const importInto = async (project) => {
-    const importArgs = ['-import', target.binaryPath];
-    if (args.analyze === false) importArgs.push('-noanalysis');
-    const result = await runOnce({ ...project, folder: target.folder }, importArgs, timeoutMs);
-    if (!/Import succeeded/.test(result.log)) {
-      throw new ToolError(`Import of ${target.binaryPath} failed:\n${explain(tailLines(result.log))}`);
-    }
+  // A local project can be open in one process only, so a file is imported
+  // before the session starts, or with the session closed. On a server the
+  // import runs on its own connection and the session just reads it after.
+  if (session === null && !target.server && target.binaryPath !== null && !await programInProject(target, pathname)) {
+    await importFile(target, timeoutMs, args.analyze);
     imported = true;
-  };
-
-  if (session === null) {
-    const project = await prepareProject(target);
-    try {
-      // A local project lists all its files on disk; a shared one does not
-      // list repository files it has not checked out, so the session is asked.
-      if (target.binaryPath !== null && target.server === null && !await programInProject(project, pathname)) {
-        await importInto(project);
-      }
-      session = await startSession(project, 300000);
-      session.target = target;
-    }
-    catch (err) {
-      if (project.lockFile) await fsp.rm(project.lockFile, { force: true }).catch(() => {});
-      throw err;
-    }
   }
-
+  if (session === null) {
+    session = await startSession(target, 300000);
+  }
   if (target.binaryPath !== null && !imported && await sessionResult({ op: 'exists', path: pathname }) === 'no') {
-    const { project } = session;
-    await closeSession(session, { keepLock: true });
-    session = null;
-    try {
-      await importInto(project);
-      session = await startSession(project, 300000);
-      session.target = target;
+    if (!target.server) {
+      await closeSession(session);
+      session = null;
     }
-    catch (err) {
-      if (project.lockFile) await fsp.rm(project.lockFile, { force: true }).catch(() => {});
-      throw err;
+    await importFile(target, timeoutMs, args.analyze);
+    imported = true;
+    if (session === null) {
+      session = await startSession(target, 300000);
     }
   }
 
   const text = await operation({ op: 'open', path: pathname });
   return `${imported ? 'Imported, analyzed and opened' : 'Opened'} ${pathname}` +
-    `${target.server ? ` from ${target.server.host}/${target.server.repository} as ${target.user}` : ''}.\n${text}`;
+    `${target.server ? ` from ${target.repository} as ${target.user}` : ''}.\n${text}`;
 }
 
 // Reads a Ghidra project's file index without Ghidra.
-async function programInProject(project, pathname) {
-  const index = path.join(project.projectDir, `${project.projectName}.rep`, 'idata', '~index.dat');
+async function programInProject(target, pathname) {
+  const [projectDir, projectName] = target.location;
+  const index = path.join(projectDir, `${projectName}.rep`, 'idata', '~index.dat');
   let text;
   try {
     text = await fsp.readFile(index, 'utf8');
@@ -514,10 +452,11 @@ async function programInProject(project, pathname) {
 const tools = {
   ghidra_open: {
     description:
-      'Open a program in a live Ghidra session that stays open between calls. ' +
-      'If `binary` is a file not yet in the project, it is imported and auto-analyzed first (minutes for a large binary). ' +
-      'With a Ghidra Server project (ghidra://), the program is checked out for this agent\'s user, so several agents can work on it at once. ' +
-      'Returns a summary, the version and who else has it checked out.',
+      'Open a program in a live Ghidra session that stays open between calls, in the project ghidra.js uses for this directory ' +
+      '(a local project, or a ghidra:// repository on a Ghidra Server). ' +
+      'If `binary` is a file not yet in the project, it is imported and auto-analyzed first (minutes for a large binary); ' +
+      'on a server the import is committed. On a server the program is read at its latest version. ' +
+      'Call it again to read versions others committed since.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -536,59 +475,31 @@ const tools = {
     description:
       'Run JavaScript against the open program (Ghidra.js: currentProgram, currentAPI, JavaHelper.getClass, require). ' +
       'A single expression is returned as is; otherwise the code is the body of an async function: use `return` and `await`. ' +
-      'Each call is one transaction: its changes are kept when it returns and rolled back when it throws; no startTransaction needed. ' +
       'State kept between calls goes on `$`; `const`/`let` do not survive the call. ' +
-      'Calls that change the program are recorded and replayed if another agent commits first, so make each change self-contained: ' +
-      'look things up by address inside the call, do not use objects kept on `$`, and do not use `await` in a change. ' +
+      'Each call is one transaction, rolled back if it throws; never call startTransaction. ' +
+      'To change the program, pass `commit` with a message saying what the change does: the code then runs on the latest version ' +
+      'and the change is checked in. On a Ghidra Server this takes the program for writing for the length of the call, ' +
+      'waiting while another agent is committing; without `commit`, changes there are rolled back. ' +
+      'After a commit the program is reopened and `$` is cleared. ' +
       'Return only what is needed: filter and summarize in the code.',
     inputSchema: {
       type: 'object',
       properties: {
         code: { type: 'string', description: 'JavaScript to run.' },
-        timeout_ms: { type: 'number', description: 'Wait this long for the result; after that the promise is kept in $.pending. Default 60000.' },
+        commit: { type: 'string', description: 'Commit message. When given, the changes the code makes are committed with it.' },
+        timeout_ms: { type: 'number', description: 'Without commit: wait this long for the result; after that the promise is kept in $.pending. Default 60000.' },
+        wait_s: { type: 'number', description: 'With commit: how long to wait for another agent\'s commit to finish. Default 120.' },
       },
       required: ['code'],
     },
-    async call({ code, timeout_ms = 60000 }) {
-      return operation({ code, timeout: timeout_ms }, timeout_ms + 30000);
-    },
-  },
-
-  ghidra_commit: {
-    description:
-      'Commit the changes to the open program with a message: save, then check in to version control ' +
-      '(the first commit adds the file to it). On a Ghidra Server, if another agent committed first, their version is pulled ' +
-      'and this session\'s changes are replayed onto it before checking in; changes that no longer apply are reported as conflicts. ' +
-      'Commit after each coherent piece of work, describing what was done (functions renamed, types, comments).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', description: 'What the changes are.' },
-      },
-      required: ['message'],
-    },
-    async call({ message }) {
-      return operation({ op: 'commit', message });
-    },
-  },
-
-  ghidra_update: {
-    description:
-      'Bring in versions other agents committed, replaying this session\'s uncommitted changes onto the latest one. ' +
-      'With discard_local: true, drop the uncommitted changes instead (a copy is kept as a .keep file).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        discard_local: { type: 'boolean', description: 'Drop uncommitted changes. Default false.' },
-      },
-    },
-    async call({ discard_local = false }) {
-      return operation({ op: 'update', discard_local });
+    async call({ code, commit = null, timeout_ms = 60000, wait_s = 120 }) {
+      const waitMs = wait_s * 1000;
+      return operation({ code, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
     },
   },
 
   ghidra_status: {
-    description: 'Show the open program\'s version, newer versions committed by others with their messages, who else has it checked out, and how many changes are not committed.',
+    description: 'Show which version of the open program this session reads, newer versions others committed with their messages, and who is committing right now.',
     inputSchema: { type: 'object', properties: {} },
     async call() {
       return operation({ op: 'status' });
@@ -596,7 +507,7 @@ const tools = {
   },
 
   ghidra_close: {
-    description: 'Close the session. Uncommitted changes are saved in this agent\'s checkout and still need ghidra_commit to reach others.',
+    description: 'Close the session.',
     inputSchema: { type: 'object', properties: {} },
     async call() {
       if (session === null) return 'No open session.';
@@ -700,9 +611,8 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-// The session saves and exits by itself when its socket closes, because this
-// process went away; Ghidra runs detached so it can finish saving. Its pid
-// stays in the slot's lock file until then.
+// The session exits by itself when its socket closes, because this process
+// went away; Ghidra runs detached so it can finish saving a local project.
 const shutdown = () => {
   if (session !== null && session.socket) session.socket.destroy();
   process.exit(0);

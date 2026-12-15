@@ -19,10 +19,7 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/plugin/mcp.js"
-      ],
-      "env": {
-        "GHIDRAJS_DATA": "${CLAUDE_PLUGIN_DATA}"
-      }
+      ]
     }
   }
 }

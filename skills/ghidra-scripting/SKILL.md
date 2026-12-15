@@ -33,7 +33,8 @@ GUI instead, add the script's folder in the Script Manager and double-click it.
 
 When the `ghidra_*` tools are available (the `ghidra-js` Claude Code plugin), prefer them
 to `run`: Ghidra starts once and keeps the program open, so each call answers in
-milliseconds instead of seconds.
+milliseconds instead of seconds. The session uses the same project as the CLI: a local
+one, or a `ghidra://` repository on a Ghidra Server.
 
 1. `ghidra_open` with the binary's path. A file not yet in the project is imported and
    auto-analyzed first; later opens take a few seconds.
@@ -42,38 +43,27 @@ milliseconds instead of seconds.
    - Anything else is the body of an async function: use `return` and `await`.
    - `const`/`let` do not survive the call. Keep what later calls need on `$`, for example
      `$.decomp` for an opened `DecompInterface`. `$._` holds the last result.
-   - Each call is one transaction: its changes are kept when it returns and rolled back
-     when it throws. Do not call `startTransaction` yourself.
-   - A call that takes longer than its `timeout_ms` keeps running; its promise is in
-     `$.pending`. A synchronous loop that never ends cannot be interrupted: the session is
-     killed and changes not saved are lost.
+   - Each call is one transaction, rolled back if it throws. Do not call
+     `startTransaction` yourself.
    - Return small, filtered results: names, counts, one function's code. Never dump every
      function or the whole listing.
-3. `ghidra_commit` with a message after each coherent piece of work ("renamed the
-   parser functions", "typed the config struct"). The first commit adds the file to
-   version control. `ghidra_close` saves without committing.
+3. To change the program, pass `commit` with a message saying what the change does
+   ("name the config parser", "type the header struct"). The code then runs on the latest
+   version and the change is committed. After a commit the program is reopened and `$`
+   is cleared: create the decompiler and other helpers again.
 
-After `ghidra_commit` or `ghidra_update` the program is reopened and `$` is cleared:
-create a decompiler and other helpers again.
+On a Ghidra Server each agent works under its own user, taken from the environment Claude
+Code was started with (`GHIDRA_SERVER_USER`, `GHIDRA_SERVER_PASSWORD_FILE` or
+`GHIDRA_SERVER_PASSWORD`). Never ask for a password in the chat or put one in a tool call.
 
-### Working with other agents on a Ghidra Server
-
-With a `ghidra://host[:port]/repository` project, each agent works in its own checkout
-under its own Ghidra Server user, taken from the environment Claude Code was started with
-(`GHIDRA_SERVER_USER`, `GHIDRA_SERVER_PASSWORD_FILE` or `GHIDRA_SERVER_PASSWORD`). Never
-ask for a password in the chat and never put one in a tool call.
-
-- `ghidra_status` shows newer versions others committed (with their messages), who else
-  has the program checked out, and how many of your changes are not committed.
-- `ghidra_update` brings in what others committed.
-- If someone committed first, `ghidra_commit` pulls their version and replays your
-  changes onto it. For that, write each change so it can run again on its own: look the
-  target up by address inside the same call, do not rely on objects kept on `$`, and do
-  not use `await` in a call that changes the program.
-- A change that no longer applies (the function was removed, the address is now data) is
-  reported as a conflict and the commit stops. Look at what the other agent did, redo
-  what still makes sense, and commit again. Your previous local copy stays in the project
-  as a `.keep` file.
+- Reading needs no checkout, so agents read at the same time.
+- A call with `commit` takes the program for writing for the length of the call, the way
+  `ghidra.js run` does, so commits from different agents take turns: a call waits while
+  another agent's commit is in progress. Keep these calls short and do the analysis in
+  calls without `commit` first.
+- Without `commit`, changes on a server are rolled back.
+- When others committed since you opened the program, results say so; call `ghidra_open`
+  again to read their work. `ghidra_status` lists the newer versions with their messages.
 
 ## The scripting environment
 

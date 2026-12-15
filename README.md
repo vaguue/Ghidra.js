@@ -24,22 +24,20 @@ In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra start
 /plugin install ghidra-js --marketplace vaguue/Ghidra.js
 ```
 
-It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI. Its tools:
+It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
 
 - `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
-- `ghidra_eval` runs JavaScript against it. Each call is one transaction: kept when it returns, rolled back when it throws.
-- `ghidra_commit` saves and checks the changes in with a message, so the project keeps a history of what the agent did. The first commit adds the program to version control.
-- `ghidra_update` and `ghidra_status` show and bring in what other agents committed.
-- `ghidra_close` ends the session; uncommitted changes stay in the agent's checkout.
+- `ghidra_eval` runs JavaScript against it. With `commit: "message"` the changes it makes are committed with that message.
+- `ghidra_status` shows newer versions others committed.
+- `ghidra_close` ends the session.
 
-#### Several agents on one Ghidra Server
-Point the project at a repository (`npx ghidra.js config project ghidra://server:13100/my-repo`) and start each agent with its own Ghidra Server user in its environment:
+On a Ghidra Server, start each agent with its own user in its environment:
 
 ```bash
 GHIDRA_SERVER_USER=agent-1 GHIDRA_SERVER_PASSWORD_FILE=~/.ghidra/agent-1.pw claude
 ```
 
-`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Each agent gets its own working project under the plugin's data folder and a normal (non-exclusive) checkout, so agents work on the same program at once, under different users or the same one. When another agent committed first, `ghidra_commit` takes the newer version and replays the agent's own changes onto it before checking in, because Ghidra cannot merge without its GUI; a change that no longer applies is reported as a conflict, and the previous local copy is kept as a `.keep` file. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
+`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Agents read the latest version at the same time. A `ghidra_eval` call with `commit` checks the program out exclusively, runs on the latest version, checks in and ends the checkout, as `ghidra.js run` does; when another agent is committing at that moment it retries until the program is free. If an agent dies while holding the program, the server drops its checkout once the connection is gone, in about half a minute. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
 
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed
