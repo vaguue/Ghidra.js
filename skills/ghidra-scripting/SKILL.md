@@ -29,6 +29,31 @@ npx ghidra.js run analyze.ts target.bin -- 0x1000 verbose
 script is cheap. Changes a script makes are saved back into the project. To run inside the
 GUI instead, add the script's folder in the Script Manager and double-click it.
 
+## Live session (Claude Code plugin)
+
+When the `ghidra_open`, `ghidra_eval` and `ghidra_close` tools are available (the
+`ghidra-js` Claude Code plugin), prefer them to `run` for exploring: Ghidra starts once
+and keeps the program open, so each call answers in milliseconds instead of seconds.
+
+1. `ghidra_open` with the binary's path. A file not yet in the project is imported and
+   auto-analyzed first; later opens take a few seconds.
+2. `ghidra_eval` as many times as needed. The same globals as in a script are there.
+   - A single expression is returned as is: `currentProgram.getName()`.
+   - Anything else is the body of an async function: use `return` and `await`.
+   - `const`/`let` do not survive the call. Keep what later calls need on `$`, for example
+     `$.decomp` for an opened `DecompInterface`. `$._` holds the last result.
+   - A call that takes longer than its `timeout_ms` keeps running; its promise is in
+     `$.pending`. A synchronous loop that never ends cannot be interrupted: the session is
+     killed and its unsaved changes are lost.
+   - Return small, filtered results: names, counts, one function's code. Never dump every
+     function or the whole listing.
+3. `ghidra_close` when done. Ghidra saves the program then.
+
+The whole session runs inside the one transaction Ghidra opens for a script. Change the
+program directly, without `startTransaction`. Never end a transaction with `commit=false`:
+that marks the session's transaction aborted and every change since `ghidra_open` is
+discarded on close (the tools warn when it happens).
+
 ## The scripting environment
 
 These globals are injected (same as Ghidra's Java `GhidraScript` state):

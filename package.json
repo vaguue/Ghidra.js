@@ -6,6 +6,7 @@
     "scripts/install.js",
     "scripts/search.js",
     "scripts/runner.js",
+    "scripts/project.js",
     "scripts/docs.js",
     "scripts/sys.js",
     "README.md"

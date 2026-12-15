@@ -1,0 +1,14 @@
+{
+  "name": "ghidra-js",
+  "description": "Ghidra.js plugins for Claude Code.",
+  "owner": {
+    "name": "Seva D."
+  },
+  "plugins": [
+    {
+      "name": "ghidra-js",
+      "source": "./",
+      "description": "Reverse engineering with Ghidra from Claude Code: a live Ghidra session driven with JavaScript, and the Ghidra.js scripting skill."
+    }
+  ]
+}

@@ -17,6 +17,15 @@ npx skills add vaguue/Ghidra.js
 
 Then just ask your agent to analyze a binary, and it will know how to import it and run scripts against it. There's a bunch of similar skills and tools out there, but this one lets the agent to code in JavaScript. 
 
+### Claude Code plugin
+In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra starts once, keeps the program open, and the agent runs JavaScript against it call after call, with its variables kept in between. Each call takes milliseconds instead of a Ghidra start.
+
+```
+/plugin install ghidra-js --marketplace vaguue/Ghidra.js
+```
+
+It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI, and Ghidra saves the program when the session closes.
+
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed
 - Supported platforms: Windows (x86_64), Linux (x86_64), MacOS (x86_64 or arm64)
