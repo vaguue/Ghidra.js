@@ -97,6 +97,7 @@ With no configuration, `import`/`run` use a project named after the nearest `pac
 ```bash
 npm install --save-dev @types/ghidra.js
 ```
+The typings in `typings/` are generated from Ghidra itself: signatures by reflection over its jars, parameter names and descriptions from its javadoc, and Java values typed the way they reach JavaScript (a `long` is a `bigint`, a `List` an array, a `Map` a plain object; iterators work with `for...of`). `JavaHelper.getClass('<fully.qualified.Name>')` is typed with the class's static members and constructors. To regenerate them against your Ghidra, with a JDK on PATH: `npm run typings`.
 
 ### Remote / shared projects
 To work against a [Ghidra Server](https://ghidra.re/) repository, point `project` at a `ghidra://` URL and supply credentials:

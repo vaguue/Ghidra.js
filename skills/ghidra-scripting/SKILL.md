@@ -71,9 +71,11 @@ addresses or names.
 - `ghidra_run` runs one with `args` (they arrive in `ARGV`), and takes `commit` like
   `ghidra_eval`.
 - The same file runs outside the session: `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
-- `npx tsc -p ghidra_scripts` type-checks them (with `typescript`, `@types/ghidra.js` and
-  `@types/node` installed). `@types/ghidra.js` does not cover the whole Ghidra API, so
-  check reported errors against `ghidra.js docs` before changing working code.
+- `npx tsc -p ghidra_scripts` type-checks them against typings generated from Ghidra's own
+  classes (with `typescript` and `@types/node` installed). A Java `long` arrives as a
+  `bigint`, lists and arrays as arrays, maps as plain objects; Java iterators work with
+  `for...of`. Classes from `JavaHelper.getClass('<fully.qualified.Name>')` are typed with
+  their static members and constructors.
 
 ### Ghidra Server
 

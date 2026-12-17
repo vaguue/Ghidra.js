@@ -515,33 +515,23 @@ const isExpression = (code) => {
   }
 };
 
-const SUPPORT_FILES = {
-  'tsconfig.json': JSON.stringify({
+// The typings that ship with the plugin, generated from Ghidra itself
+// (typings/generator), with the script globals (ARGV, currentAPI) included.
+const typingsFile = path.join(__dirname, '..', 'typings', 'index.d.ts');
+
+async function writeSupportFiles() {
+  const tsconfig = {
     compilerOptions: {
       target: 'es2021',
       module: 'commonjs',
       lib: ['es2021'],
-      types: ['ghidra.js', 'node'],
+      types: ['node'],
       strict: false,
       noEmit: true,
-      skipLibCheck: true,
     },
-    include: ['*.ts'],
-  }, null, 2) + '\n',
-  'session.d.ts': [
-    '// Globals a Ghidra.js script gets besides those in @types/ghidra.js.',
-    'declare var ARGV: string[];',
-    'declare var currentAPI: any;',
-    'declare var script: any;',
-    '',
-  ].join('\n'),
-};
-
-async function writeSupportFiles() {
-  for (const [name, text] of Object.entries(SUPPORT_FILES)) {
-    const file = path.join(scriptsDir(), name);
-    if (!await exists(file)) await fsp.writeFile(file, text);
-  }
+    include: ['*.ts', typingsFile],
+  };
+  await fsp.writeFile(path.join(scriptsDir(), 'tsconfig.json'), JSON.stringify(tsconfig, null, 2) + '\n');
 }
 
 const commentLines = (text) => String(text).trim().split(/\r?\n/).map((line) => `// ${line}`.trimEnd());
@@ -573,8 +563,8 @@ async function saveScript({ name, code, description, usage, category, author }) 
   await writeSupportFiles();
   await fsp.writeFile(file, text);
   if (existed !== null && existed !== file) await fsp.rm(existed, { force: true });
-  return `${existed !== null ? 'Replaced' : 'Saved'} ${relative}. Its types can be checked with npx tsc -p ghidra_scripts ` +
-    '(needs typescript, @types/ghidra.js and @types/node); @types/ghidra.js does not cover the whole Ghidra API, so check reported errors against the javadoc (ghidra.js docs).';
+  return `${existed !== null ? 'Replaced' : 'Saved'} ${relative}. Check its types with npx tsc -p ghidra_scripts ` +
+    '(needs typescript and @types/node installed).';
 }
 
 async function loadScript(name) {
