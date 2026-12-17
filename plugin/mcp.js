@@ -20,6 +20,8 @@ const vm = require('vm');
 const { spawn } = require('child_process');
 
 const { exists } = require('../scripts/sys');
+const { getGhidraDir } = require('../scripts/search');
+const { ensureExtension } = require('./extension');
 const {
   resolveProject,
   resolveProgram,
@@ -396,6 +398,18 @@ async function openProgram(args) {
     session = null;
   }
 
+  // The session runs JavaScript in Ghidra through the Ghidra.js extension:
+  // install it first if this Ghidra does not have it.
+  let installedNote = null;
+  if (session === null) {
+    try {
+      installedNote = await ensureExtension(await getGhidraDir());
+    }
+    catch (err) {
+      throw new ToolError(err.message);
+    }
+  }
+
   // A local project can be open in one process only, so a file is imported
   // before the session starts, or with the session closed. On a server the
   // import runs on its own connection and the session just reads it after.
@@ -419,7 +433,7 @@ async function openProgram(args) {
   }
 
   const text = await operation({ op: 'open', path: pathname });
-  return `${imported ? 'Imported, analyzed and opened' : 'Opened'} ${pathname}` +
+  return `${installedNote ? `${installedNote}\n` : ''}${imported ? 'Imported, analyzed and opened' : 'Opened'} ${pathname}` +
     `${target.server ? ` from ${target.repository} as ${target.user}` : ''}.\n${text}`;
 }
 

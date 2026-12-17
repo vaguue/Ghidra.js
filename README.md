@@ -24,7 +24,7 @@ In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra start
 /plugin install ghidra-js --marketplace vaguue/Ghidra.js
 ```
 
-It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
+It needs Ghidra and Node.js. If Ghidra does not have the Ghidra.js extension yet, or has one built for another Ghidra version, the plugin installs the build for your Ghidra version from the latest release the first time it opens a program; set `GHIDRAJS_EXTENSION_ZIP` to a downloaded release zip to install from a file instead. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
 
 - `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
 - `ghidra_eval` runs TypeScript or JavaScript against it. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
