@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+// Imports and analyzes a binary into the project ghidra.js uses for the
+// current directory, as `ghidra.js import` does (with -commit on a ghidra://
+// project). Part of the Claude Code plugin: run it in the background, and the
+// session is told when it finishes. No dependencies.
+//
+//   ghidra-import <file> [--folder <in-project folder>] [--no-analysis] [--project <path or URL>]
+
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+
+const {
+  resolveProject,
+  projectArgs,
+  connectionArgs,
+  serverPassword,
+  headlessEnv,
+  analyzeHeadlessPath,
+} = require('../scripts/project');
+
+const usage = 'usage: ghidra-import <file> [--folder <in-project folder>] [--no-analysis] [--project <path or ghidra:// URL>]';
+
+function parse(argv) {
+  const options = { file: null, folder: null, analysis: true, project: null };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--folder') options.folder = argv[++i];
+    else if (arg === '--project') options.project = argv[++i];
+    else if (arg === '--no-analysis') options.analysis = false;
+    else if (arg === '-h' || arg === '--help') {
+      console.log(usage);
+      process.exit(0);
+    }
+    else if (options.file === null) options.file = arg;
+    else {
+      console.error(`[ghidra-import] unexpected argument: ${arg}\n${usage}`);
+      process.exit(2);
+    }
+  }
+  if (options.file === null) {
+    console.error(usage);
+    process.exit(2);
+  }
+  return options;
+}
+
+const shown = (line) => {
+  const text = line.replace(/^Password:/, '').trim();
+  if (text.startsWith('Picked up ') || /Password entry will NOT be masked|\bsecs$/.test(text)) return null;
+  return /REPORT|ERROR|Exception|WARN|authenticating/.test(text) ? text : null;
+};
+
+async function main() {
+  const options = parse(process.argv.slice(2));
+  const file = path.resolve(options.file);
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    console.error(`[ghidra-import] no such file: ${file}`);
+    process.exit(1);
+  }
+
+  const proj = await resolveProject({ project: options.project });
+  if (!proj.remote) {
+    fs.mkdirSync(proj.projectDir, { recursive: true });
+  }
+  const args = [...projectArgs(proj, options.folder), '-import', file, ...connectionArgs(proj)];
+  if (!options.analysis) args.push('-noanalysis');
+  if (proj.remote) args.push('-commit', `Import ${path.basename(file)}`);
+
+  const where = proj.remote ? proj.url : `${proj.projectName} (${proj.projectDir})`;
+  const started = Date.now();
+  console.log(`[ghidra-import] importing ${path.basename(file)} into ${where}${options.analysis ? ' with analysis' : ''}`);
+
+  const password = args.includes('-p') ? serverPassword() : null;
+  const logFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ghidra-import-')), 'ghidra.log');
+  const log = fs.createWriteStream(logFile);
+  const child = spawn(await analyzeHeadlessPath(), args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: headlessEnv(),
+    shell: process.platform === 'win32',
+    windowsHide: true,
+  });
+  child.stdin.on('error', () => {});
+  child.stdin.end(password === null ? '' : `${password}\n`);
+
+  const lines = [];
+  let pending = '';
+  const onData = (chunk) => {
+    log.write(chunk);
+    pending += chunk.toString();
+    let newline;
+    while ((newline = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, newline).trimEnd();
+      pending = pending.slice(newline + 1);
+      lines.push(line);
+      const text = shown(line);
+      if (text !== null) console.log(text);
+    }
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  log.end();
+  const seconds = Math.round((Date.now() - started) / 1000);
+  const text = lines.join('\n');
+
+  if (/Import succeeded/.test(text)) {
+    const inProject = `/${[options.folder, path.basename(file)].filter(Boolean).join('/').replace(/^\/+/, '')}`;
+    console.log(`[ghidra-import] done in ${seconds} s: ${inProject} is in ${where}. Open it with ghidra_open.`);
+    fs.rmSync(path.dirname(logFile), { recursive: true, force: true });
+    process.exit(0);
+  }
+
+  console.log(`[ghidra-import] failed after ${seconds} s (exit code ${code}). Full log: ${logFile}`);
+  if (/LockException|is locked|Unable to lock/i.test(text)) {
+    console.log('[ghidra-import] The local project is open elsewhere, for example in the ghidra session: call ghidra_close, then import again.');
+  }
+  else if (/password|authenticat/i.test(text) && proj.remote) {
+    console.log('[ghidra-import] Check GHIDRA_SERVER_USER and the password this agent was started with.');
+  }
+  process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(`[ghidra-import] ${err.message}`);
+  process.exit(1);
+});

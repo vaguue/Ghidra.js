@@ -16,6 +16,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const net = require('net');
 const crypto = require('crypto');
+const vm = require('vm');
 const { spawn } = require('child_process');
 
 const { exists } = require('../scripts/sys');
@@ -447,6 +448,182 @@ async function programInProject(target, pathname) {
   return false;
 }
 
+// ---- TypeScript ----
+
+// Code may be TypeScript: types are stripped before it reaches Ghidra, with
+// Node's own stripTypeScriptTypes (Node 22.13 or later).
+function toJavaScript(code) {
+  let strip;
+  try {
+    strip = require('node:module').stripTypeScriptTypes;
+  }
+  catch (err) {
+    strip = undefined;
+  }
+  if (typeof strip !== 'function') {
+    return code;
+  }
+  // Session code is a function body (top-level return), so it is stripped
+  // inside a function; strip mode keeps every other character in place.
+  const prefix = 'async function ghidrajs() {\n';
+  const suffix = '\n}';
+  try {
+    const stripped = strip(`${prefix}${code}${suffix}`, { mode: 'strip' });
+    return stripped.slice(prefix.length, stripped.length - suffix.length);
+  }
+  catch (err) {
+    throw new ToolError(`Could not read the code as TypeScript: ${err.message}`);
+  }
+}
+
+// ---- saved scripts ----
+
+// Scripts are saved in ghidra_scripts/ under the directory Claude Code was
+// started in, as TypeScript Ghidra.js scripts with Ghidra's script header:
+// `ghidra.js run` runs them too. The session runs only the part between the
+// markers, so `return` gives the result and ARGV holds the arguments.
+const BODY_START = '// ghidra.js:body';
+const BODY_END = '// ghidra.js:end';
+const SCRIPT_EXTENSIONS = ['.ts', '.js'];
+
+const scriptsDir = () => path.join(process.cwd(), 'ghidra_scripts');
+
+function scriptBaseName(name) {
+  const bare = String(name).replace(/\.(ts|js)$/, '');
+  if (!/^[A-Za-z0-9_.-]+$/.test(bare)) {
+    throw new ToolError(`Not a script name: ${name} (letters, digits, ".", "-" and "_")`);
+  }
+  return bare;
+}
+
+async function findScript(name) {
+  const bare = scriptBaseName(name);
+  for (const extension of SCRIPT_EXTENSIONS) {
+    const file = path.join(scriptsDir(), `${bare}${extension}`);
+    if (await exists(file)) return file;
+  }
+  return null;
+}
+
+const isExpression = (code) => {
+  try {
+    new vm.Script(`(async ($, ARGV) => { return (${toJavaScript(code)}\n); })`);
+    return true;
+  }
+  catch (err) {
+    return false;
+  }
+};
+
+const SUPPORT_FILES = {
+  'tsconfig.json': JSON.stringify({
+    compilerOptions: {
+      target: 'es2021',
+      module: 'commonjs',
+      lib: ['es2021'],
+      types: ['ghidra.js', 'node'],
+      strict: false,
+      noEmit: true,
+      skipLibCheck: true,
+    },
+    include: ['*.ts'],
+  }, null, 2) + '\n',
+  'session.d.ts': [
+    '// Globals a Ghidra.js script gets besides those in @types/ghidra.js.',
+    'declare var ARGV: string[];',
+    'declare var currentAPI: any;',
+    'declare var script: any;',
+    '',
+  ].join('\n'),
+};
+
+async function writeSupportFiles() {
+  for (const [name, text] of Object.entries(SUPPORT_FILES)) {
+    const file = path.join(scriptsDir(), name);
+    if (!await exists(file)) await fsp.writeFile(file, text);
+  }
+}
+
+const commentLines = (text) => String(text).trim().split(/\r?\n/).map((line) => `// ${line}`.trimEnd());
+
+async function saveScript({ name, code, description, usage, category, author }) {
+  const bare = scriptBaseName(name);
+  const file = path.join(scriptsDir(), `${bare}.ts`);
+  const relative = path.relative(process.cwd(), file);
+  const body = isExpression(code) ? `return (${code}\n);` : code;
+  const text = [
+    ...commentLines(description),
+    `// Arguments (ARGV): ${usage}`,
+    `// Run: ghidra_run "${bare}", or npx ghidra.js run ${relative} <program> -- <arguments>`,
+    `//@category ${category}`,
+    `//@author ${author}`,
+    '',
+    '(async () => {',
+    'const $: any = {};',
+    BODY_START,
+    body,
+    BODY_END,
+    '})().then((result) => {',
+    '  if (result !== undefined) console.log(result);',
+    '});',
+    '',
+  ].join('\n');
+  const existed = await findScript(bare);
+  await fsp.mkdir(scriptsDir(), { recursive: true });
+  await writeSupportFiles();
+  await fsp.writeFile(file, text);
+  if (existed !== null && existed !== file) await fsp.rm(existed, { force: true });
+  return `${existed !== null ? 'Replaced' : 'Saved'} ${relative}. Its types can be checked with npx tsc -p ghidra_scripts ` +
+    '(needs typescript, @types/ghidra.js and @types/node); @types/ghidra.js does not cover the whole Ghidra API, so check reported errors against the javadoc (ghidra.js docs).';
+}
+
+async function loadScript(name) {
+  const file = await findScript(name);
+  if (file === null) {
+    const saved = (await listScripts()).map(({ name: saved }) => saved);
+    throw new ToolError(`No saved script ${name}. Saved scripts: ${saved.join(', ') || 'none'}`);
+  }
+  const text = await fsp.readFile(file, 'utf8');
+  const start = text.indexOf(BODY_START);
+  const end = text.indexOf(BODY_END);
+  return start !== -1 && end > start ? text.slice(start + BODY_START.length, end) : text;
+}
+
+// Ghidra's script header: comment lines at the top are the description, then
+// lines with @tags (ScriptInfo).
+function parseHeader(text) {
+  const description = [];
+  const tags = {};
+  let usage = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '') continue;
+    if (!line.startsWith('//')) break;
+    const content = line.slice(2).trim();
+    if (content.startsWith('@')) {
+      const [tag, ...rest] = content.slice(1).split(/\s+/);
+      tags[tag] = rest.join(' ');
+    }
+    else if (Object.keys(tags).length === 0) {
+      if (content.startsWith('Arguments (ARGV):')) usage = content.slice('Arguments (ARGV):'.length).trim();
+      else if (!content.startsWith('Run:')) description.push(content);
+    }
+  }
+  return { description: description.join(' ').trim(), usage, category: tags.category || null, author: tags.author || null };
+}
+
+async function listScripts() {
+  const entries = await fsp.readdir(scriptsDir()).catch(() => []);
+  const scripts = [];
+  for (const entry of entries.sort()) {
+    const extension = path.extname(entry);
+    if (!SCRIPT_EXTENSIONS.includes(extension) || entry.endsWith('.d.ts')) continue;
+    const text = await fsp.readFile(path.join(scriptsDir(), entry), 'utf8');
+    scripts.push({ name: path.basename(entry, extension), file: entry, ...parseHeader(text) });
+  }
+  return scripts;
+}
+
 // ---- tools ----
 
 const tools = {
@@ -454,8 +631,9 @@ const tools = {
     description:
       'Open a program in a live Ghidra session that stays open between calls, in the project ghidra.js uses for this directory ' +
       '(a local project, or a ghidra:// repository on a Ghidra Server). ' +
-      'If `binary` is a file not yet in the project, it is imported and auto-analyzed first (minutes for a large binary); ' +
-      'on a server the import is committed. On a server the program is read at its latest version. ' +
+      'If `binary` is a file not yet in the project, it is imported and auto-analyzed first and this call waits for it; ' +
+      'for a large binary run `ghidra-import <file>` in the background with Bash instead: you are notified when the analysis ends, then open it here. ' +
+      'On a server the import is committed and the program is read at its latest version. ' +
       'Call it again to read versions others committed since.',
     inputSchema: {
       type: 'object',
@@ -473,7 +651,7 @@ const tools = {
 
   ghidra_eval: {
     description:
-      'Run JavaScript against the open program (Ghidra.js: currentProgram, currentAPI, JavaHelper.getClass, require). ' +
+      'Run TypeScript or JavaScript against the open program (Ghidra.js: currentProgram, currentAPI, JavaHelper.getClass, require). ' +
       'A single expression is returned as is; otherwise the code is the body of an async function: use `return` and `await`. ' +
       'State kept between calls goes on `$`; `const`/`let` do not survive the call. ' +
       'Each call is one transaction, rolled back if it throws; never call startTransaction. ' +
@@ -481,20 +659,79 @@ const tools = {
       'and the change is checked in. On a Ghidra Server this takes the program for writing for the length of the call, ' +
       'waiting while another agent is committing; without `commit`, changes there are rolled back. ' +
       'After a commit the program is reopened and `$` is cleared. ' +
+      'With `save_as`, code that ran without error is kept as a script for later sessions (see ghidra_scripts, ghidra_run): ' +
+      'it then needs `description` and `usage`; read its arguments from ARGV. ' +
       'Return only what is needed: filter and summarize in the code.',
     inputSchema: {
       type: 'object',
       properties: {
-        code: { type: 'string', description: 'JavaScript to run.' },
+        code: { type: 'string', description: 'TypeScript or JavaScript to run.' },
         commit: { type: 'string', description: 'Commit message. When given, the changes the code makes are committed with it.' },
         timeout_ms: { type: 'number', description: 'Without commit: wait this long for the result; after that the promise is kept in $.pending. Default 60000.' },
         wait_s: { type: 'number', description: 'With commit: how long to wait for another agent\'s commit to finish. Default 120.' },
+        save_as: { type: 'string', description: 'Save the code, when it runs without error, as ghidra_scripts/<name>.ts.' },
+        description: { type: 'string', description: 'With save_as: what the script does and what it returns. Becomes the description in Ghidra\'s script header.' },
+        usage: { type: 'string', description: 'With save_as: the arguments it reads from ARGV, for example "<function address> [new name]", or "none".' },
+        category: { type: 'string', description: 'With save_as: category in Ghidra\'s Script Manager. Default "Ghidra.js".' },
       },
       required: ['code'],
     },
-    async call({ code, commit = null, timeout_ms = 60000, wait_s = 120 }) {
+    async call({ code, commit = null, timeout_ms = 60000, wait_s = 120, save_as = null, description = null, usage = null, category = 'Ghidra.js' }) {
+      if (save_as !== null) {
+        scriptBaseName(save_as);
+        if (!description || !usage) {
+          throw new ToolError('save_as needs `description` (what the script does and returns) and `usage` (its ARGV arguments, or "none").');
+        }
+      }
       const waitMs = wait_s * 1000;
-      return operation({ code, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
+      const text = await operation({ code: toJavaScript(code), commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
+      if (save_as === null) return text;
+      const author = process.env.GHIDRA_SERVER_USER || 'Claude Code';
+      return `${text}\n\n${await saveScript({ name: save_as, code, description, usage, category, author })}`;
+    },
+  },
+
+  ghidra_scripts: {
+    description:
+      'List the scripts saved with ghidra_eval save_as, from earlier sessions too: name, description, arguments and category. ' +
+      'With `name`, return that script\'s source.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Show the source of this script.' },
+      },
+    },
+    async call({ name = null }) {
+      if (name !== null) {
+        const file = await findScript(name);
+        if (file === null) throw new ToolError(`No saved script ${name}.`);
+        return `${path.relative(process.cwd(), file)}:\n${await fsp.readFile(file, 'utf8')}`;
+      }
+      const scripts = await listScripts();
+      if (scripts.length === 0) return `No saved scripts in ${path.relative(process.cwd(), scriptsDir()) || scriptsDir()}.`;
+      return scripts.map(({ name: saved, description, usage, category }) =>
+        `${saved}: ${description || '(no description)'}\n  arguments: ${usage || 'not described'}${category ? `\n  category: ${category}` : ''}`).join('\n');
+    },
+  },
+
+  ghidra_run: {
+    description:
+      'Run a saved script (see ghidra_scripts) against the open program, with arguments in ARGV. Takes `commit` like ghidra_eval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        script: { type: 'string', description: 'Name of the saved script.' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Arguments, available to the script as ARGV.' },
+        commit: { type: 'string', description: 'Commit message. When given, the changes the script makes are committed with it.' },
+        timeout_ms: { type: 'number', description: 'Without commit: wait this long for the result. Default 60000.' },
+        wait_s: { type: 'number', description: 'With commit: how long to wait for another agent\'s commit to finish. Default 120.' },
+      },
+      required: ['script'],
+    },
+    async call({ script, args = [], commit = null, timeout_ms = 60000, wait_s = 120 }) {
+      const code = toJavaScript(await loadScript(script));
+      const waitMs = wait_s * 1000;
+      return operation({ code, argv: args, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
     },
   },
 

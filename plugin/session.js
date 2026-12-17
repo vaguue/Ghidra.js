@@ -184,9 +184,10 @@ const summary = () => [
 
 // eval and new Function are disabled in Javet; vm compiles through the script
 // compiler instead. A lone expression is returned as is, anything else is the
-// body of an async function where `return` gives the result.
+// body of an async function where `return` gives the result. ARGV holds the
+// arguments a saved script is run with.
 const asFunction = (body) =>
-  vm.runInThisContext(`(async ($) => {\n${body}\n})`, { filename: 'session' });
+  vm.runInThisContext(`(async ($, ARGV) => {\n${body}\n})`, { filename: 'session' });
 
 const compile = (code) => {
   try {
@@ -353,7 +354,7 @@ const commitLocally = async (fn, message) => {
   return success(outcome.value, notes);
 };
 
-const evaluate = async ({ code, commit = null, timeout = 60000, wait = 120000 }) => {
+const evaluate = async ({ code, argv = [], commit = null, timeout = 60000, wait = 120000 }) => {
   if (program === null) {
     return reply({ ok: false, error: 'No program is open: call ghidra_open first.' });
   }
@@ -362,7 +363,9 @@ const evaluate = async ({ code, commit = null, timeout = 60000, wait = 120000 })
   }
   let fn;
   try {
-    fn = compile(code);
+    const compiled = compile(code);
+    const args = Array.from(argv, String);
+    fn = (state) => compiled(state, args);
   }
   catch (err) {
     return failure(err);

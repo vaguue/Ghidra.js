@@ -37,7 +37,11 @@ milliseconds instead of seconds. The session uses the same project as the CLI: a
 one, or a `ghidra://` repository on a Ghidra Server.
 
 1. `ghidra_open` with the binary's path. A file not yet in the project is imported and
-   auto-analyzed first; later opens take a few seconds.
+   auto-analyzed first, and the call waits for it. For a large binary, run
+   `ghidra-import <file>` with Bash in the background instead (`--folder <dir>`,
+   `--no-analysis` as needed): you are notified when the analysis is done, and can keep
+   working meanwhile. In a local project close the session (`ghidra_close`) first, since a
+   local project can be open in one process only.
 2. `ghidra_eval` as many times as needed. The same globals as in a script are there.
    - A single expression is returned as is: `currentProgram.getName()`.
    - Anything else is the body of an async function: use `return` and `await`.
@@ -47,10 +51,31 @@ one, or a `ghidra://` repository on a Ghidra Server.
      `startTransaction` yourself.
    - Return small, filtered results: names, counts, one function's code. Never dump every
      function or the whole listing.
+   - TypeScript works, and is preferred for code worth keeping.
 3. To change the program, pass `commit` with a message saying what the change does
    ("name the config parser", "type the header struct"). The code then runs on the latest
    version and the change is committed. After a commit the program is reopened and `$`
    is cleared: create the decompiler and other helpers again.
+
+### Saved scripts
+
+Code worth running again goes to `ghidra_eval` with `save_as: "<name>"`, a `description`
+(what it does and returns) and a `usage` (its arguments, or "none"). Once it ran without
+error it is saved as `ghidra_scripts/<name>.ts` in the directory Claude Code runs in, with
+Ghidra's script header. Write it to read its arguments from `ARGV` instead of hard-coding
+addresses or names.
+
+- `ghidra_scripts` lists the saved scripts, from earlier sessions too, with their
+  descriptions and arguments; check it before writing something new. With `name` it
+  returns a script's source.
+- `ghidra_run` runs one with `args` (they arrive in `ARGV`), and takes `commit` like
+  `ghidra_eval`.
+- The same file runs outside the session: `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
+- `npx tsc -p ghidra_scripts` type-checks them (with `typescript`, `@types/ghidra.js` and
+  `@types/node` installed). `@types/ghidra.js` does not cover the whole Ghidra API, so
+  check reported errors against `ghidra.js docs` before changing working code.
+
+### Ghidra Server
 
 On a Ghidra Server each agent works under its own user, taken from the environment Claude
 Code was started with (`GHIDRA_SERVER_USER`, `GHIDRA_SERVER_PASSWORD_FILE` or

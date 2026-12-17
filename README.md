@@ -27,9 +27,12 @@ In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra start
 It needs Ghidra with the Ghidra.js extension installed (see [Getting Started](#getting-started)) and Node.js. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
 
 - `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
-- `ghidra_eval` runs JavaScript against it. With `commit: "message"` the changes it makes are committed with that message.
+- `ghidra_eval` runs TypeScript or JavaScript against it. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
+- `ghidra_scripts` lists the saved scripts with their descriptions and arguments; `ghidra_run` runs one with arguments in `ARGV`. The same files run with `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
 - `ghidra_status` shows newer versions others committed.
 - `ghidra_close` ends the session.
+
+The plugin also puts a `ghidra-import <file>` command on the agent's PATH. The agent runs it in the background for a large binary and is told when the analysis is done. TypeScript needs Node.js 22.13 or later; the plugin strips the types with Node's own `stripTypeScriptTypes`.
 
 On a Ghidra Server, start each agent with its own user in its environment:
 
