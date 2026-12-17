@@ -1,8 +1,11 @@
-// Installs the Ghidra.js extension into Ghidra when it is missing or built for
-// another Ghidra version, so the plugin needs nothing but Ghidra itself. It
-// takes the release asset built for the installed Ghidra version and unpacks
-// it where scripts/install.js does. No dependencies: fetch, and zlib for the
-// zip.
+// Installs the Ghidra.js extension into Ghidra when it is missing, so the
+// plugin needs nothing but Ghidra itself. It takes the latest release's build
+// for this platform, the one for the installed Ghidra version if there is one
+// and the newest otherwise, and unpacks it where scripts/install.js does. An
+// extension that is already installed is left alone, whatever its version:
+// Ghidra loads extensions built for other versions (it only asks about the
+// version when installing from its GUI), and they usually work. No
+// dependencies: fetch, and zlib for the zip.
 
 const os = require('os');
 const path = require('path');
@@ -14,6 +17,7 @@ const { systemId, exists } = require('../scripts/sys');
 const { findSettingsDir } = require('../scripts/search');
 
 const RELEASES = process.env.GHIDRAJS_RELEASES || 'https://github.com/vaguue/Ghidra.js/releases/latest/download';
+const RELEASES_API = process.env.GHIDRAJS_RELEASES_API || 'https://api.github.com/repos/vaguue/Ghidra.js/releases/latest';
 const EXTENSION = 'Ghidra.js';
 
 function readProperties(text) {
@@ -105,11 +109,46 @@ async function extract(buffer, target) {
 
 // ---- installing ----
 
-async function download(asset) {
-  if (process.env.GHIDRAJS_EXTENSION_ZIP) {
-    return fsp.readFile(process.env.GHIDRAJS_EXTENSION_ZIP);
+const compareVersions = (a, b) => {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
   }
-  const url = `${RELEASES}/${asset}`;
+  return 0;
+};
+
+// CI names assets <platform>-Ghidra.js-Javet-Ghidra_<Ghidra version>.zip.
+async function pickAsset(platform, version) {
+  const exact = `${platform}-Ghidra.js-Javet-Ghidra_${version}.zip`;
+  let assets;
+  try {
+    const response = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ghidra.js' } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    assets = (await response.json()).assets || [];
+  }
+  catch (err) {
+    // Without the list, try the build for this exact version by its name.
+    return { name: exact, url: `${RELEASES}/${exact}` };
+  }
+  const builds = assets
+    .map((asset) => ({ asset, match: asset.name.match(new RegExp(`^${platform}-Ghidra\\.js-Javet-Ghidra_([\\d.]+)\\.zip$`, 'i')) }))
+    .filter(({ match }) => match !== null)
+    .map(({ asset, match }) => ({ name: asset.name, url: asset.browser_download_url, builtFor: match[1] }));
+  if (builds.length === 0) {
+    throw new Error(`the latest Ghidra.js release has no build of the extension for ${platform}`);
+  }
+  const chosen = builds.find((build) => build.builtFor === version) ||
+    builds.sort((a, b) => compareVersions(b.builtFor, a.builtFor))[0];
+  return { name: chosen.name, url: chosen.url };
+}
+
+async function download(platform, version) {
+  if (process.env.GHIDRAJS_EXTENSION_ZIP) {
+    return { name: path.basename(process.env.GHIDRAJS_EXTENSION_ZIP), data: await fsp.readFile(process.env.GHIDRAJS_EXTENSION_ZIP) };
+  }
+  const { name, url } = await pickAsset(platform, version);
   let response;
   try {
     response = await fetch(url, { redirect: 'follow' });
@@ -117,38 +156,29 @@ async function download(asset) {
   catch (err) {
     throw new Error(`could not download ${url}: ${err.message}`);
   }
-  if (response.status === 404) {
-    throw new Error(`the latest Ghidra.js release has no build of the extension for this Ghidra (${asset} at ${RELEASES})`);
-  }
   if (!response.ok) {
     throw new Error(`could not download ${url}: HTTP ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  return { name, data: Buffer.from(await response.arrayBuffer()) };
 }
 
-// Returns null when the extension is already there for this Ghidra version,
-// or a sentence saying what was installed.
+// Returns null when the extension is already installed, or a sentence saying
+// what was installed.
 async function ensureExtension(ghidraDir) {
   const version = await ghidraVersion(ghidraDir);
   if (version === null) {
     throw new Error(`${ghidraDir} does not look like a Ghidra installation (no Ghidra/application.properties)`);
   }
   const dirs = await extensionDirs(ghidraDir);
-  const found = [];
   for (const dir of dirs) {
-    const installed = await installedVersion(dir);
-    if (installed !== null) found.push({ dir, installed });
-  }
-  if (found.some(({ installed }) => installed === version)) {
-    return null;
+    if (await installedVersion(dir) !== null) return null;
   }
 
   const [platform] = systemId().split('-');
-  const asset = `${platform}-Ghidra.js-Javet-Ghidra_${version}.zip`;
   const manual = 'Install it by hand: npm install -g ghidra.js, or File > Install Extensions in Ghidra with the release zip.';
   let archive;
   try {
-    archive = await download(asset);
+    archive = await download(platform, version);
   }
   catch (err) {
     throw new Error(`The Ghidra.js extension is not installed in Ghidra ${version}, and ${err.message}. ${manual}`);
@@ -156,16 +186,12 @@ async function ensureExtension(ghidraDir) {
 
   const target = dirs[0];
   const staging = await fsp.mkdtemp(path.join(os.tmpdir(), 'ghidrajs-extension-'));
+  let builtFor;
   try {
-    await extract(archive, staging);
-    const unpacked = await installedVersion(staging);
-    if (unpacked === null) throw new Error(`${asset} has no ${EXTENSION}/extension.properties`);
-    if (unpacked !== version) throw new Error(`${asset} is built for Ghidra ${unpacked}, not ${version}`);
-
+    await extract(archive.data, staging);
+    builtFor = await installedVersion(staging);
+    if (builtFor === null) throw new Error(`${archive.name} has no ${EXTENSION}/extension.properties`);
     await fsp.mkdir(target, { recursive: true });
-    for (const { dir } of found) {
-      await fsp.rm(path.join(dir, EXTENSION), { recursive: true, force: true });
-    }
     const destination = path.join(target, EXTENSION);
     if (!await exists(destination)) {
       await fsp.cp(path.join(staging, EXTENSION), destination, { recursive: true });
@@ -181,8 +207,8 @@ async function ensureExtension(ghidraDir) {
     await fsp.rm(staging, { recursive: true, force: true });
   }
 
-  const replaced = found.length > 0 ? ` (replacing the one built for Ghidra ${found.map(({ installed }) => installed).join(', ')})` : '';
-  return `Installed the Ghidra.js extension for Ghidra ${version} into ${target}${replaced}.`;
+  const other = builtFor !== version ? ` It is the build for Ghidra ${builtFor}; the release has none for ${version}, and Ghidra usually runs it.` : '';
+  return `Installed the Ghidra.js extension (${archive.name}) into ${target}.${other}`;
 }
 
 module.exports = { ensureExtension };
