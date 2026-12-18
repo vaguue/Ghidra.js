@@ -12,6 +12,8 @@
     "plugin/mcp.js",
     "plugin/session.js",
     "plugin/extension.js",
+    "plugin/javadoc.js",
+    "plugin/zip.js",
     "README.md"
   ],
   "bin": {

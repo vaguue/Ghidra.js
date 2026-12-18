@@ -22,6 +22,7 @@ const { spawn } = require('child_process');
 const { exists } = require('../scripts/sys');
 const { getGhidraDir } = require('../scripts/search');
 const { ensureExtension } = require('./extension');
+const { renderClass } = require('./javadoc');
 const {
   resolveProject,
   resolveProgram,
@@ -736,6 +737,30 @@ const tools = {
       const code = toJavaScript(await loadScript(script));
       const waitMs = wait_s * 1000;
       return operation({ code, argv: args, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
+    },
+  },
+
+  ghidra_docs: {
+    description:
+      'Ghidra API documentation from the javadoc of the installed Ghidra, so it matches the version in use: a class\'s signature, ' +
+      'fields and constants, method signatures and what it inherits; with `method`, one member\'s description, parameters and return value. ' +
+      'Look methods up here instead of guessing signatures. Needs no open session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        class: { type: 'string', description: 'Simple class name (FunctionManager) or fully-qualified name (ghidra.program.model.listing.FunctionManager).' },
+        method: { type: 'string', description: 'Show only this member, in detail.' },
+        full: { type: 'boolean', description: 'Include every member\'s description. Default false.' },
+      },
+      required: ['class'],
+    },
+    async call({ class: className, method = null, full = false }) {
+      try {
+        return renderClass(await getGhidraDir(), className, { method, full });
+      }
+      catch (err) {
+        throw new ToolError(err.message);
+      }
     },
   },
 

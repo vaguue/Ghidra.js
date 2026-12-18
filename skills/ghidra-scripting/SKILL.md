@@ -169,7 +169,8 @@ The `run` CLI bundles scripts with esbuild to an IIFE for the Javet engine, so:
 
 Do not guess Ghidra API signatures — your knowledge may be approximate for niche or newer
 classes. Look them up from the installed Ghidra's own javadoc, which matches the exact
-version in use:
+version in use: with the plugin, the `ghidra_docs` tool (`class`, optionally `method` or
+`full`); otherwise the CLI:
 
 ```bash
 npx ghidra.js docs DecompInterface              # class summary + method signatures

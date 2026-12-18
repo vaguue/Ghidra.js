@@ -5,16 +5,16 @@
 // extension that is already installed is left alone, whatever its version:
 // Ghidra loads extensions built for other versions (it only asks about the
 // version when installing from its GUI), and they usually work. No
-// dependencies: fetch, and zlib for the zip.
+// dependencies: fetch, and plugin/zip.js for the archive.
 
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
-const zlib = require('zlib');
 
 const { systemId, exists } = require('../scripts/sys');
 const { findSettingsDir } = require('../scripts/search');
+const { zipFromBuffer } = require('./zip');
 
 const RELEASES = process.env.GHIDRAJS_RELEASES || 'https://github.com/vaguue/Ghidra.js/releases/latest/download';
 const RELEASES_API = process.env.GHIDRAJS_RELEASES_API || 'https://api.github.com/repos/vaguue/Ghidra.js/releases/latest';
@@ -48,51 +48,11 @@ async function installedVersion(dir) {
   return text === null ? null : readProperties(text).version || 'unknown';
 }
 
-// ---- zip ----
-
-// Reads a zip archive held in memory: the central directory at its end lists
-// every entry with the offset of its local header.
-function unzip(buffer) {
-  let eocd = -1;
-  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65557); i--) {
-    if (buffer.readUInt32LE(i) === 0x06054b50) {
-      eocd = i;
-      break;
-    }
-  }
-  if (eocd === -1) throw new Error('not a zip archive');
-  const count = buffer.readUInt16LE(eocd + 10);
-  let offset = buffer.readUInt32LE(eocd + 16);
-  const entries = [];
-  for (let n = 0; n < count; n++) {
-    if (buffer.readUInt32LE(offset) !== 0x02014b50) throw new Error('broken zip central directory');
-    const method = buffer.readUInt16LE(offset + 10);
-    const compressedSize = buffer.readUInt32LE(offset + 20);
-    const nameLength = buffer.readUInt16LE(offset + 28);
-    const extraLength = buffer.readUInt16LE(offset + 30);
-    const commentLength = buffer.readUInt16LE(offset + 32);
-    const localOffset = buffer.readUInt32LE(offset + 42);
-    const name = buffer.toString('utf8', offset + 46, offset + 46 + nameLength);
-    offset += 46 + nameLength + extraLength + commentLength;
-
-    const localNameLength = buffer.readUInt16LE(localOffset + 26);
-    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
-    const start = localOffset + 30 + localNameLength + localExtraLength;
-    const raw = buffer.subarray(start, start + compressedSize);
-    entries.push({
-      name,
-      data: () => {
-        if (method === 0) return raw;
-        if (method === 8) return zlib.inflateRawSync(raw);
-        throw new Error(`unsupported zip compression ${method} for ${name}`);
-      },
-    });
-  }
-  return entries;
-}
+// ---- unpacking ----
 
 async function extract(buffer, target) {
-  for (const entry of unzip(buffer)) {
+  const archive = zipFromBuffer(buffer);
+  for (const entry of archive.entries) {
     const name = entry.name.replace(/\\/g, '/');
     if (name.startsWith('/') || name.split('/').includes('..')) {
       throw new Error(`refusing to unpack ${entry.name}`);
@@ -103,7 +63,7 @@ async function extract(buffer, target) {
       continue;
     }
     await fsp.mkdir(path.dirname(out), { recursive: true });
-    await fsp.writeFile(out, entry.data());
+    await fsp.writeFile(out, archive.data(entry));
   }
 }
 

@@ -29,6 +29,7 @@ It needs Ghidra and Node.js. If Ghidra does not have the Ghidra.js extension yet
 - `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
 - `ghidra_eval` runs TypeScript or JavaScript against it. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
 - `ghidra_scripts` lists the saved scripts with their descriptions and arguments; `ghidra_run` runs one with arguments in `ARGV`. The same files run with `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
+- `ghidra_docs` shows the javadoc of a Ghidra class or method from the installed Ghidra, like `npx ghidra.js docs`; it needs no session.
 - `ghidra_status` shows newer versions others committed.
 - `ghidra_close` ends the session.
 
