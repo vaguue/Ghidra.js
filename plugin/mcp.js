@@ -154,7 +154,7 @@ async function headless({ location, folder, user: configuredUser, args, logFile 
   if (user) fullArgs.push('-connect', user);
   if (password !== null) fullArgs.push('-p');
 
-  const env = headlessEnv();
+  const env = headlessEnv(fullArgs);
 
   const log = fs.openSync(logFile, 'a');
   const child = spawn(await analyzeHeadlessPath(), fullArgs, {
@@ -368,6 +368,15 @@ async function operation(message, timeoutMs = 600000) {
   return formatReply(reply);
 }
 
+// Lets the session log in again by itself after the connection to a Ghidra
+// Server drops; the password goes over the session's private socket.
+async function authenticateSession(state) {
+  const { user, password } = await credentials(state.target.user);
+  if (state.target.server && password !== null) {
+    await request(state, { op: 'auth', user, password }, 30000);
+  }
+}
+
 async function sessionResult(message) {
   const reply = await request(liveSession(), message, 120000);
   if (!reply.ok) throw new ToolError(formatReply(reply));
@@ -420,6 +429,7 @@ async function openProgram(args) {
   }
   if (session === null) {
     session = await startSession(target, 300000);
+    await authenticateSession(session);
   }
   if (target.binaryPath !== null && !imported && await sessionResult({ op: 'exists', path: pathname }) === 'no') {
     if (!target.server) {
@@ -430,6 +440,7 @@ async function openProgram(args) {
     imported = true;
     if (session === null) {
       session = await startSession(target, 300000);
+      await authenticateSession(session);
     }
   }
 

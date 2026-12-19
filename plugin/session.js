@@ -403,7 +403,60 @@ const operations = {
   },
 };
 
-const handle = async (request) => {
+// ---- the connection to a Ghidra Server ----
+
+// The password reaches analyzeHeadless once, on standard input. To log in
+// again after the connection drops (the server restarted, the laptop slept),
+// the session keeps an authenticator that answers with it.
+const authenticate = ({ user, password }) => {
+  if (password === undefined || password === null) return 'no password given';
+  const PasswordClientAuthenticator = JavaHelper.getClass('ghidra.framework.client.PasswordClientAuthenticator');
+  const ClientUtil = JavaHelper.getClass('ghidra.framework.client.ClientUtil');
+  ClientUtil.setClientAuthenticator(user ? new PasswordClientAuthenticator(user, password) : new PasswordClientAuthenticator(password));
+  return 'ok';
+};
+
+const CONNECTION_LOST = /NoSuchObjectException|NotConnectedException|Not connected|ConnectException|RemoteException|Connection refused/i;
+
+// A dropped connection leaves the project without its repository files and
+// the open program with dead remote handles, so after connecting again the
+// file is looked up again and the program reopened.
+const reconnectIfNeeded = (force) => {
+  if (!isShared) return null;
+  const repository = project.getRepository();
+  if (!force && repository.isConnected() && !repository.hadUnexpectedDisconnect()) return null;
+  if (force) {
+    try {
+      repository.disconnect();
+    }
+    catch (err) {
+    }
+  }
+  repository.connect();
+  project.getProjectData().refresh(false);
+  if (file !== null) {
+    const pathname = file.getPathname();
+    try {
+      if (program !== null) program.release(consumer);
+    }
+    catch (err) {
+    }
+    program = null;
+    globalThis.currentProgram = null;
+    const fresh = project.getProjectData().getFile(pathname);
+    if (fresh === null) {
+      file = null;
+      throw new Error(`Reconnected to the Ghidra Server, but ${pathname} is no longer in the repository`);
+    }
+    file = fresh;
+    openView();
+    clearState();
+    return `The connection to the Ghidra Server had dropped. Reconnected and reopened ${pathname} at v${viewVersion}: $ is cleared.`;
+  }
+  return 'The connection to the Ghidra Server had dropped. Reconnected.';
+};
+
+const run = async (request) => {
   if (request.code !== undefined) {
     return evaluate(request);
   }
@@ -417,6 +470,35 @@ const handle = async (request) => {
   catch (err) {
     return failure(err);
   }
+};
+
+const handle = async (request) => {
+  if (request.op === 'auth') {
+    return { ok: true, result: authenticate(request) };
+  }
+  let note = null;
+  try {
+    note = reconnectIfNeeded(false);
+  }
+  catch (err) {
+    return failure(err, 'the Ghidra Server could not be reached; nothing was run, try again once it is back');
+  }
+  let answer = await run(request);
+  // The drop may only show when a call fails: connect again and run it once
+  // more (a failed call changed nothing).
+  if (!answer.ok && isShared && CONNECTION_LOST.test(String(answer.error))) {
+    try {
+      note = reconnectIfNeeded(true);
+    }
+    catch (err) {
+      return failure(err, 'the connection to the Ghidra Server was lost and could not be restored; nothing was committed');
+    }
+    answer = await run(request);
+  }
+  if (note !== null) {
+    answer.notes = [note, ...(answer.notes || [])];
+  }
+  return answer;
 };
 
 let queue = Promise.resolve();
