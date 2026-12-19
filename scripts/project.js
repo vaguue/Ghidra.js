@@ -39,10 +39,7 @@ async function resolveProject(argv) {
   const projectRef = argv.project || cfg.project ||
     path.join(pkgRoot, sanitizeName(pkg.name || 'ghidra'));
 
-  // A password from the environment is used only when there is a server to
-  // log in to: a ghidra:// project, or a user to connect as.
-  const toServer = /^ghidra:\/\//i.test(projectRef) || Boolean(connect);
-  const password = Boolean(argv.password) || (hasServerPassword() && toServer);
+  const password = Boolean(argv.password) || hasServerPassword();
 
   if (/^ghidra:\/\//i.test(projectRef)) {
     return { remote: true, url: projectRef.replace(/\/+$/, ''), connect, keystore, password };
@@ -84,15 +81,18 @@ function serverPassword() {
   }
 };
 
-// Recent JDKs check the host name of RMI-over-TLS servers, which fails for the
-// self-signed certificate a Ghidra Server generates (CN=GhidraServer).
+// Some Ghidra and JDK combinations (seen with Ghidra 10.4 on a 2026 JDK 17)
+// check the host name in a Ghidra Server's self-signed certificate
+// (CN=GhidraServer) and refuse to connect: "No name matching <host> found".
+// Ghidra 12 on JDK 21 does not. The check is only switched off when asked,
+// with GHIDRAJS_SKIP_RMI_HOSTNAME_CHECK=1, and only for runs that talk to a
+// Ghidra Server (a ghidra:// URL or -connect).
 const RMI_ENDPOINT_FLAG = '-Djdk.rmi.ssl.client.enableEndpointIdentification=false';
 
-// Only runs that talk to a Ghidra Server (a ghidra:// URL or -connect) get it.
 function headlessEnv(args = []) {
   const env = { ...process.env };
   const toServer = args.some((arg) => arg === '-connect' || /^ghidra:\/\//i.test(String(arg)));
-  if (toServer && !process.env.GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK) {
+  if (toServer && process.env.GHIDRAJS_SKIP_RMI_HOSTNAME_CHECK === '1') {
     env.JAVA_TOOL_OPTIONS = `${env.JAVA_TOOL_OPTIONS || ''} ${RMI_ENDPOINT_FLAG}`.trim();
   }
   return env;

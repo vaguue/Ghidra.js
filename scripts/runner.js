@@ -28,7 +28,15 @@ function fail(msg) {
 // analyzeHeadless's standard input; otherwise it prompts on the terminal.
 function runHeadless(bin, args) {
   console.log(`[*] ${path.basename(bin)} ${args.join(' ')}`);
-  const password = args.includes('-p') ? serverPassword() : null;
+  let password = null;
+  if (args.includes('-p')) {
+    try {
+      password = serverPassword();
+    }
+    catch (err) {
+      console.error(`[!] ${err.message}; Ghidra will ask for the password if it needs one`);
+    }
+  }
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
       stdio: [password === null ? 'inherit' : 'pipe', 'inherit', 'inherit'],

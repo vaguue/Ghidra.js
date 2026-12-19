@@ -138,6 +138,12 @@ const explain = (tail) => {
   if (/LockException|locked/i.test(tail)) {
     return `${tail}\n\nThe project is open elsewhere (the Ghidra GUI or another session). A local project can be open once: close it there, or share the work through a Ghidra Server repository.`;
   }
+  if (/No name matching .* found|certificate_unknown/i.test(tail)) {
+    return `${tail}\n\nThe JDK rejects the server's certificate because its name does not match the host. If you trust this server, start Claude Code with GHIDRAJS_SKIP_RMI_HOSTNAME_CHECK=1 to skip that check for Ghidra Server connections.`;
+  }
+  if (/repository access list|UserAccessException/i.test(tail)) {
+    return `${tail}\n\nThis user has no access to that repository: an administrator grants it (svrAdmin -grant <user> +w <repository>, or from the Ghidra GUI).`;
+  }
   if (/password|authenticat|login/i.test(tail)) {
     return `${tail}\n\nCheck GHIDRA_SERVER_USER and the password this agent was started with.`;
   }
@@ -372,8 +378,13 @@ async function operation(message, timeoutMs = 600000) {
 // Server drops; the password goes over the session's private socket.
 async function authenticateSession(state) {
   const { user, password } = await credentials(state.target.user);
-  if (state.target.server && password !== null) {
-    await request(state, { op: 'auth', user, password }, 30000);
+  if (!state.target.server || password === null) return;
+  try {
+    const reply = await request(state, { op: 'auth', user, password }, 30000);
+    state.canRelogin = reply.ok && reply.result === 'ok';
+  }
+  catch (err) {
+    state.canRelogin = false;
   }
 }
 

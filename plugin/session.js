@@ -410,13 +410,22 @@ const operations = {
 // the session keeps an authenticator that answers with it.
 const authenticate = ({ user, password }) => {
   if (password === undefined || password === null) return 'no password given';
-  const PasswordClientAuthenticator = JavaHelper.getClass('ghidra.framework.client.PasswordClientAuthenticator');
-  const ClientUtil = JavaHelper.getClass('ghidra.framework.client.ClientUtil');
-  ClientUtil.setClientAuthenticator(user ? new PasswordClientAuthenticator(user, password) : new PasswordClientAuthenticator(password));
-  return 'ok';
+  try {
+    const PasswordClientAuthenticator = JavaHelper.getClass('ghidra.framework.client.PasswordClientAuthenticator');
+    const ClientUtil = JavaHelper.getClass('ghidra.framework.client.ClientUtil');
+    ClientUtil.setClientAuthenticator(user ? new PasswordClientAuthenticator(user, password) : new PasswordClientAuthenticator(password));
+    return 'ok';
+  }
+  catch (err) {
+    // Without it the session still works; it just cannot log in again by
+    // itself after the connection drops.
+    return `unavailable: ${err.message || err}`;
+  }
 };
 
-const CONNECTION_LOST = /NoSuchObjectException|NotConnectedException|Not connected|ConnectException|RemoteException|Connection refused/i;
+// Exceptions that mean the connection to the server is gone, as Javet reports
+// them in error messages ("... failed with error message java.rmi....").
+const CONNECTION_LOST = /java\.rmi\.(NoSuchObjectException|ConnectException|ConnectIOException)|NotConnectedException/;
 
 // A dropped connection leaves the project without its repository files and
 // the open program with dead remote handles, so after connecting again the

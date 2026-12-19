@@ -114,7 +114,7 @@ Without a terminal, for example from an agent, give the user and password in the
 
 `run` on a `ghidra://` project needs an exclusive checkout, which fails while someone else has the program checked out. Add `--read-only` to run a script that only reads: it needs no checkout and sees the latest checked-in version.
 
-Recent JDK updates verify the host name of the Ghidra Server's TLS certificate, which a server's self-signed certificate (`CN=GhidraServer`) fails. The CLI and the plugin therefore start Ghidra with `-Djdk.rmi.ssl.client.enableEndpointIdentification=false`; set `GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK=1` to keep the check, for a server with a certificate that matches its name.
+Some Ghidra and JDK combinations (seen with Ghidra 10.4 on a recent JDK 17, not with Ghidra 12 on JDK 21) refuse a Ghidra Server's self-signed certificate with "No name matching <host> found". If you trust the server, set `GHIDRAJS_SKIP_RMI_HOSTNAME_CHECK=1`: the CLI and the plugin then start Ghidra with `-Djdk.rmi.ssl.client.enableEndpointIdentification=false` for server connections.
 
 ## Writing scripts in TypeScript inside Ghidra
 When running scripts through Ghidra's own Script Manager (not the CLI), there is no build step, so TypeScript must be compiled to JavaScript first. The [`@types/ghidra.js`](#typescript) typings work the same in either case.
