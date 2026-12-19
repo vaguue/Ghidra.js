@@ -77,7 +77,7 @@ async function main() {
   const log = fs.createWriteStream(logFile);
   const child = spawn(await analyzeHeadlessPath(), args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: headlessEnv(),
+    env: headlessEnv(args),
     shell: process.platform === 'win32',
     windowsHide: true,
   });

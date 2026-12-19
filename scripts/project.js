@@ -35,11 +35,14 @@ async function resolveProject(argv) {
 
   const connect = argv.connect || process.env.GHIDRA_SERVER_USER || cfg.connect;
   const keystore = argv.keystore || cfg.keystore;
-  const password = Boolean(argv.password) || serverPassword() !== null;
-
   // Default: a project named after the package, in the package's directory.
   const projectRef = argv.project || cfg.project ||
     path.join(pkgRoot, sanitizeName(pkg.name || 'ghidra'));
+
+  // A password from the environment is used only when there is a server to
+  // log in to: a ghidra:// project, or a user to connect as.
+  const toServer = /^ghidra:\/\//i.test(projectRef) || Boolean(connect);
+  const password = Boolean(argv.password) || (hasServerPassword() && toServer);
 
   if (/^ghidra:\/\//i.test(projectRef)) {
     return { remote: true, url: projectRef.replace(/\/+$/, ''), connect, keystore, password };
@@ -60,6 +63,8 @@ function projectArgs(proj, folder) {
   const sub = folder ? '/' + String(folder).replace(/^\/+/, '') : '';
   return proj.remote ? [proj.url + sub] : [proj.projectDir, proj.projectName + sub];
 };
+
+const hasServerPassword = () => Boolean(process.env.GHIDRA_SERVER_PASSWORD || process.env.GHIDRA_SERVER_PASSWORD_FILE);
 
 // A Ghidra Server password given to this process, for -p without a terminal:
 // GHIDRA_SERVER_PASSWORD, or the first line of GHIDRA_SERVER_PASSWORD_FILE.
@@ -83,9 +88,11 @@ function serverPassword() {
 // self-signed certificate a Ghidra Server generates (CN=GhidraServer).
 const RMI_ENDPOINT_FLAG = '-Djdk.rmi.ssl.client.enableEndpointIdentification=false';
 
-function headlessEnv() {
+// Only runs that talk to a Ghidra Server (a ghidra:// URL or -connect) get it.
+function headlessEnv(args = []) {
   const env = { ...process.env };
-  if (!process.env.GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK) {
+  const toServer = args.some((arg) => arg === '-connect' || /^ghidra:\/\//i.test(String(arg)));
+  if (toServer && !process.env.GHIDRAJS_KEEP_RMI_ENDPOINT_CHECK) {
     env.JAVA_TOOL_OPTIONS = `${env.JAVA_TOOL_OPTIONS || ''} ${RMI_ENDPOINT_FLAG}`.trim();
   }
   return env;
@@ -122,6 +129,7 @@ async function analyzeHeadlessPath() {
 
 module.exports = {
   serverPassword,
+  hasServerPassword,
   headlessEnv,
   findPackageRoot,
   sanitizeName,

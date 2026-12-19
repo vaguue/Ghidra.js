@@ -32,7 +32,7 @@ function runHeadless(bin, args) {
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
       stdio: [password === null ? 'inherit' : 'pipe', 'inherit', 'inherit'],
-      env: headlessEnv(),
+      env: headlessEnv(args),
     });
     if (password !== null) {
       child.stdin.on('error', () => {});
