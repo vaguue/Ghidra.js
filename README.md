@@ -27,11 +27,13 @@ In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra start
 It needs Ghidra and Node.js. If Ghidra does not have the Ghidra.js extension yet, the plugin installs it from the latest release the first time it opens a program: the build for your Ghidra version if the release has one, the newest build for your platform otherwise (Ghidra usually runs extensions built for another version). An extension you installed yourself is left as it is. Set `GHIDRAJS_EXTENSION_ZIP` to a downloaded release zip to install from a file instead. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
 
 - `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
-- `ghidra_eval` runs TypeScript or JavaScript against it. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
+- `ghidra_eval` runs TypeScript or JavaScript against an opened program, named in each call: subagents share the session, and can work on different programs without switching them under each other. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
 - `ghidra_scripts` lists the saved scripts with their descriptions and arguments; `ghidra_run` runs one with arguments in `ARGV`. The same files run with `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
 - `ghidra_docs` shows the javadoc of a Ghidra class or method from the installed Ghidra, like `npx ghidra.js docs`; it needs no session.
-- `ghidra_status` shows newer versions others committed.
-- `ghidra_close` ends the session.
+- `ghidra_status` shows the open programs and newer versions others committed.
+- `ghidra_close` closes one program, or the whole session.
+
+If Ghidra dies, or the connection to a Ghidra Server drops, the next call starts it again or reconnects and reopens the program. A commit interrupted by a dropped connection is looked up in the version history before it is run again, so it does not go in twice. The log of a Ghidra that died is kept in the temporary directory as `ghidrajs-died-<time>.log`.
 
 The plugin also puts a `ghidra-import <file>` command on the agent's PATH. The agent runs it in the background for a large binary and is told when the analysis is done. TypeScript needs Node.js 22.13 or later; the plugin strips the types with Node's own `stripTypeScriptTypes`.
 
@@ -41,7 +43,7 @@ On a Ghidra Server, start each agent with its own user in its environment:
 GHIDRA_SERVER_USER=agent-1 GHIDRA_SERVER_PASSWORD_FILE=~/.ghidra/agent-1.pw claude
 ```
 
-`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Agents read the latest version at the same time. A `ghidra_eval` call with `commit` checks the program out exclusively, runs on the latest version, checks in and ends the checkout, as `ghidra.js run` does; when another agent is committing at that moment it retries until the program is free. If an agent dies while holding the program, the server drops its checkout once the connection is gone, in about half a minute. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
+`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Agents read the latest version at the same time. A `ghidra_eval` call with `commit` checks the program out exclusively, runs on the latest version, checks in and ends the checkout, as `ghidra.js run` does; when another agent is committing at that moment it retries until the program is free. If an agent dies while holding the program, the server drops its checkout once the connection is gone. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
 
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed

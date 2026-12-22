@@ -40,6 +40,7 @@ if (process.env.CLAUDE_PROJECT_DIR) {
 }
 
 class ToolError extends Error {}
+class SessionDied extends Error {}
 
 // ---- credentials ----
 
@@ -229,10 +230,20 @@ async function runOnce(project, args, timeoutMs) {
 
 // ---- the live session ----
 
+// One Ghidra process, on one project, with any number of its programs open.
+// Subagents of one Claude Code share this server and cannot be told apart, so
+// every call names its program and nothing depends on which was opened last.
 let session = null;
+
+// In-project path -> target, for the programs opened so far. A call on one of
+// them starts Ghidra again if it has died and reopens the program.
+const known = new Map();
 
 const socketPathIn = (dir) =>
   isWindows ? `\\\\.\\pipe\\ghidrajs-${process.pid}-${crypto.randomBytes(4).toString('hex')}` : path.join(dir, 's.sock');
+
+// Where a session notes the exclusive checkout it holds.
+const checkoutFileIn = (dir) => path.join(dir, 'checkout.json');
 
 const connect = (socketPath) => new Promise((resolve, reject) => {
   const socket = net.createConnection(socketPath);
@@ -249,7 +260,7 @@ async function startSession(target, timeoutMs) {
   const state = await headless({
     location: target.location,
     user: target.user,
-    args: ['-scriptPath', __dirname, '-postScript', 'session.js', socketPath],
+    args: ['-scriptPath', __dirname, '-postScript', 'session.js', socketPath, checkoutFileIn(dir)],
     logFile,
   });
   Object.assign(state, { dir, logFile, socketPath, target, nextId: 1, pending: new Map() });
@@ -278,6 +289,9 @@ async function startSession(target, timeoutMs) {
   }
 
   state.socket = socket;
+  // Without a listener, a write to a Ghidra that just died would end this
+  // process too; 'close' follows and fails the waiting calls.
+  socket.on('error', () => {});
   let buffered = '';
   socket.setEncoding('utf8');
   socket.on('data', (chunk) => {
@@ -294,16 +308,23 @@ async function startSession(target, timeoutMs) {
     }
   });
   socket.on('close', () => {
+    state.disconnected = true;
     for (const waiting of state.pending.values()) {
-      waiting.reject(new ToolError('The Ghidra session closed'));
+      waiting.reject(new SessionDied());
     }
     state.pending.clear();
   });
   return state;
 }
 
+const isDead = (state) => state.exited || state.disconnected === true;
+
 function request(state, message, timeoutMs) {
   return new Promise((resolve, reject) => {
+    if (isDead(state)) {
+      reject(new SessionDied());
+      return;
+    }
     const id = state.nextId++;
     const timer = setTimeout(() => {
       state.pending.delete(id);
@@ -313,11 +334,12 @@ function request(state, message, timeoutMs) {
       resolve: (reply) => { clearTimeout(timer); resolve(reply); },
       reject: (err) => { clearTimeout(timer); reject(err); },
     });
-    state.socket.write(JSON.stringify({ id, ...message }) + '\n');
+    state.socket.write(JSON.stringify({ ...message, id }) + '\n');
   });
 }
 
 async function closeSession(state, timeoutMs = 300000) {
+  let problem = null;
   if (!state.exited) {
     try {
       await request(state, { op: 'close' }, 120000);
@@ -334,16 +356,82 @@ async function closeSession(state, timeoutMs = 300000) {
       kill(state);
     }
   }
+  if (state.exitCode !== 0) problem = `Ghidra exited with code ${state.exitCode}:\n${await tailOf(state.logFile)}`;
   await fsp.rm(state.dir, { recursive: true, force: true }).catch(() => {});
-  return state.exitCode === 0 ? null : `Ghidra exited with code ${state.exitCode}:\n${await tailOf(state.logFile)}`;
+  return problem;
 }
 
-function liveSession() {
-  if (session === null || session.exited) {
-    session = null;
-    throw new ToolError('No open session: call ghidra_open first.');
+// Clears away a session whose Ghidra died or was killed. Its log is kept, and
+// the exclusive checkout it may have held is remembered to be given back.
+async function buryDeadSession() {
+  const state = session;
+  session = null;
+  kill(state);
+  let timeout;
+  await Promise.race([state.closed, new Promise((resolve) => { timeout = setTimeout(resolve, 10000); })]);
+  clearTimeout(timeout);
+  await readLeftoverCheckout(state);
+  const tail = await tailOf(state.logFile);
+  const kept = path.join(os.tmpdir(), `ghidrajs-died-${new Date().toISOString().replace(/[:.]/g, '-')}.log`);
+  const saved = await fsp.copyFile(state.logFile, kept).then(() => true, () => false);
+  await fsp.rm(state.dir, { recursive: true, force: true }).catch(() => {});
+  return `${tail}${saved ? `\n\nGhidra's log: ${kept}` : ''}`;
+}
+
+let leftoverCheckout = null;
+
+async function readLeftoverCheckout(state) {
+  try {
+    leftoverCheckout = JSON.parse(await fsp.readFile(checkoutFileIn(state.dir), 'utf8'));
   }
-  return session;
+  catch (err) {
+  }
+}
+
+// A server that is restarting or a network that just came back refuses
+// connections for a while: starting is tried again for half a minute.
+const SERVER_AWAY = /Connection to server failed|NotConnectedException: Unavailable|Connection refused/;
+const START_RETRY_MS = 30000;
+
+async function ensureSession(target) {
+  if (session !== null && isDead(session)) await buryDeadSession();
+  if (session !== null) return;
+  const deadline = Date.now() + START_RETRY_MS;
+  for (;;) {
+    try {
+      session = await startSession(target, 300000);
+      break;
+    }
+    catch (err) {
+      if (!target.server || !SERVER_AWAY.test(err.message) || Date.now() > deadline) throw err;
+      await sleep(3000);
+    }
+  }
+  await authenticateSession(session);
+  if (leftoverCheckout !== null && target.server) {
+    try {
+      await request(session, { op: 'end_checkout', ...leftoverCheckout }, 60000);
+    }
+    catch (err) {
+    }
+  }
+  leftoverCheckout = null;
+}
+
+const normalizePath = (name) => `/${String(name).replace(/^\/+/, '')}`;
+
+// The program a call names: its in-project path, or just its name when only
+// one opened program has it.
+function resolveKnown(name) {
+  const open = Array.from(known.keys());
+  const wanted = normalizePath(name);
+  if (known.has(wanted)) return wanted;
+  const base = path.posix.basename(wanted);
+  const matches = open.filter((pathname) => path.posix.basename(pathname) === base);
+  if (matches.length === 1 && !String(name).replace(/^\.?\/+/, '').includes('/')) return matches[0];
+  throw new ToolError(
+    `${name} is not open: call ghidra_open first.${open.length > 0 ? ` Opened so far: ${open.join(', ')}` : ''}`
+  );
 }
 
 const formatReply = (reply) => {
@@ -355,23 +443,44 @@ const formatReply = (reply) => {
   return parts.join('\n\n');
 };
 
-async function operation(message, timeoutMs = 600000) {
-  const state = liveSession();
+async function operation(message, timeoutMs = 600000, again = true) {
   let reply;
   try {
-    reply = await request(state, message, timeoutMs);
+    reply = await request(session, message, timeoutMs);
   }
   catch (err) {
-    if (err.message !== 'timeout') throw err;
-    kill(state);
-    session = null;
+    const died = err instanceof SessionDied;
+    if (!died && err.message !== 'timeout') throw err;
+    const committing = message.commit !== undefined && message.commit !== null;
+    const tail = await buryDeadSession();
     throw new ToolError(
-      'The session stopped answering (likely a synchronous loop that never ends) and was killed. ' +
-      'Nothing from the unfinished call was committed; call ghidra_open to start again.'
+      `${died ? 'Ghidra died during this call.' : 'The call never ended (likely a synchronous loop) and Ghidra was killed.'} ` +
+      `${committing ? 'Its commit may or may not have gone in: look at the versions with ghidra_status before running it again. ' : 'Its changes were not kept. '}` +
+      `The next call starts Ghidra again by itself.\n\n${tail}`
     );
+  }
+  if (reply.restart) {
+    const { target } = session;
+    await readLeftoverCheckout(session);
+    await closeSession(session, 30000);
+    session = null;
+    if (reply.rerun && again) {
+      await ensureSession(target);
+      const text = await operation(message, timeoutMs, false);
+      return `${text}\n\nThe connection to the Ghidra Server dropped during a commit that did not go in; Ghidra was started again and the call was run again.`;
+    }
   }
   if (!reply.ok) throw new ToolError(formatReply(reply));
   return formatReply(reply);
+}
+
+// Runs code on an opened program, whatever happened to Ghidra since.
+async function onProgram(name, message, timeoutMs) {
+  const pathname = resolveKnown(name);
+  const restarted = session === null || isDead(session);
+  await ensureSession(known.get(pathname));
+  const text = await operation({ ...message, path: pathname }, timeoutMs);
+  return restarted ? `${text}\n\nGhidra was not running and was started again: $ is empty.` : text;
 }
 
 // Lets the session log in again by itself after the connection to a Ghidra
@@ -389,7 +498,7 @@ async function authenticateSession(state) {
 }
 
 async function sessionResult(message) {
-  const reply = await request(liveSession(), message, 120000);
+  const reply = await request(session, message, 120000);
   if (!reply.ok) throw new ToolError(formatReply(reply));
   return reply.result;
 }
@@ -414,10 +523,14 @@ async function openProgram(args) {
   const pathname = programPath(target);
   let imported = false;
 
-  if (session !== null && (session.exited || session.target.key !== target.key)) {
-    if (!session.exited) await closeSession(session);
-    session = null;
+  if (session !== null && isDead(session)) await buryDeadSession();
+  if (session !== null && session.target.key !== target.key) {
+    throw new ToolError(
+      `This session is on another project (${session.target.location.join('/')}), with ${Array.from(known.keys()).join(', ') || 'no program'} open. ` +
+      'If no other agent is using it, call ghidra_close, then open this one.'
+    );
   }
+  if (session === null && known.size > 0 && Array.from(known.values())[0].key !== target.key) known.clear();
 
   // The session runs JavaScript in Ghidra through the Ghidra.js extension:
   // install it first if this Ghidra does not have it.
@@ -438,24 +551,21 @@ async function openProgram(args) {
     await importFile(target, timeoutMs, args.analyze);
     imported = true;
   }
-  if (session === null) {
-    session = await startSession(target, 300000);
-    await authenticateSession(session);
-  }
+  await ensureSession(target);
   if (target.binaryPath !== null && !imported && await sessionResult({ op: 'exists', path: pathname }) === 'no') {
     if (!target.server) {
+      const busy = await sessionResult({ op: 'busy' });
+      if (busy) throw new ToolError(`A call on ${busy} is still running, and importing into a local project needs it closed: try again when it is done.`);
       await closeSession(session);
       session = null;
     }
     await importFile(target, timeoutMs, args.analyze);
     imported = true;
-    if (session === null) {
-      session = await startSession(target, 300000);
-      await authenticateSession(session);
-    }
+    await ensureSession(target);
   }
 
   const text = await operation({ op: 'open', path: pathname });
+  known.set(pathname, target);
   return `${installedNote ? `${installedNote}\n` : ''}${imported ? 'Imported, analyzed and opened' : 'Opened'} ${pathname}` +
     `${target.server ? ` from ${target.repository} as ${target.user}` : ''}.\n${text}`;
 }
@@ -661,7 +771,8 @@ const tools = {
       'If `binary` is a file not yet in the project, it is imported and auto-analyzed first and this call waits for it; ' +
       'for a large binary run `ghidra-import <file>` in the background with Bash instead: you are notified when the analysis ends, then open it here. ' +
       'On a server the import is committed and the program is read at its latest version. ' +
-      'Call it again to read versions others committed since.',
+      'Several programs of the project can be open at once: the other tools take the program they work on. ' +
+      'Call it again to read versions others committed since. If Ghidra dies or the server connection drops, the next call recovers by itself.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -678,10 +789,11 @@ const tools = {
 
   ghidra_eval: {
     description:
-      'Run TypeScript or JavaScript against the open program (Ghidra.js: currentProgram, currentAPI, JavaHelper.getClass, require). ' +
+      'Run TypeScript or JavaScript against an opened program, which is currentProgram during the call (Ghidra.js: currentProgram, currentAPI, JavaHelper.getClass, require). ' +
       'A single expression is returned as is; otherwise the code is the body of an async function: use `return` and `await`. ' +
       'State kept between calls goes on `$`; `const`/`let` do not survive the call. ' +
-      'Each call is one transaction, rolled back if it throws; never call startTransaction. ' +
+      'Subagents share the session: each program has its own `$`, and agents working on the same program share it, so use distinct names there. ' +
+      'Each call is one transaction, rolled back if it throws; never call startTransaction or save. ' +
       'To change the program, pass `commit` with a message saying what the change does: the code then runs on the latest version ' +
       'and the change is checked in. On a Ghidra Server this takes the program for writing for the length of the call, ' +
       'waiting while another agent is committing; without `commit`, changes there are rolled back. ' +
@@ -692,6 +804,7 @@ const tools = {
     inputSchema: {
       type: 'object',
       properties: {
+        program: { type: 'string', description: 'The opened program to work on: its name, or its in-project path (/folder/name).' },
         code: { type: 'string', description: 'TypeScript or JavaScript to run.' },
         commit: { type: 'string', description: 'Commit message. When given, the changes the code makes are committed with it.' },
         timeout_ms: { type: 'number', description: 'Without commit: wait this long for the result; after that the promise is kept in $.pending. Default 60000.' },
@@ -701,9 +814,9 @@ const tools = {
         usage: { type: 'string', description: 'With save_as: the arguments it reads from ARGV, for example "<function address> [new name]", or "none".' },
         category: { type: 'string', description: 'With save_as: category in Ghidra\'s Script Manager. Default "Ghidra.js".' },
       },
-      required: ['code'],
+      required: ['program', 'code'],
     },
-    async call({ code, commit = null, timeout_ms = 60000, wait_s = 120, save_as = null, description = null, usage = null, category = 'Ghidra.js' }) {
+    async call({ program, code, commit = null, timeout_ms = 60000, wait_s = 120, save_as = null, description = null, usage = null, category = 'Ghidra.js' }) {
       if (save_as !== null) {
         scriptBaseName(save_as);
         if (!description || !usage) {
@@ -711,7 +824,7 @@ const tools = {
         }
       }
       const waitMs = wait_s * 1000;
-      const text = await operation({ code: toJavaScript(code), commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
+      const text = await onProgram(program, { code: toJavaScript(code), commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
       if (save_as === null) return text;
       const author = process.env.GHIDRA_SERVER_USER || 'Claude Code';
       return `${text}\n\n${await saveScript({ name: save_as, code, description, usage, category, author })}`;
@@ -743,22 +856,23 @@ const tools = {
 
   ghidra_run: {
     description:
-      'Run a saved script (see ghidra_scripts) against the open program, with arguments in ARGV. Takes `commit` like ghidra_eval.',
+      'Run a saved script (see ghidra_scripts) against an opened program, with arguments in ARGV. Takes `commit` like ghidra_eval.',
     inputSchema: {
       type: 'object',
       properties: {
+        program: { type: 'string', description: 'The opened program to work on: its name, or its in-project path (/folder/name).' },
         script: { type: 'string', description: 'Name of the saved script.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Arguments, available to the script as ARGV.' },
         commit: { type: 'string', description: 'Commit message. When given, the changes the script makes are committed with it.' },
         timeout_ms: { type: 'number', description: 'Without commit: wait this long for the result. Default 60000.' },
         wait_s: { type: 'number', description: 'With commit: how long to wait for another agent\'s commit to finish. Default 120.' },
       },
-      required: ['script'],
+      required: ['program', 'script'],
     },
-    async call({ script, args = [], commit = null, timeout_ms = 60000, wait_s = 120 }) {
+    async call({ program, script, args = [], commit = null, timeout_ms = 60000, wait_s = 120 }) {
       const code = toJavaScript(await loadScript(script));
       const waitMs = wait_s * 1000;
-      return operation({ code, argv: args, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
+      return onProgram(program, { code, argv: args, commit, timeout: timeout_ms, wait: waitMs }, timeout_ms + (commit === null ? 0 : waitMs) + 30000);
     },
   },
 
@@ -787,18 +901,45 @@ const tools = {
   },
 
   ghidra_status: {
-    description: 'Show which version of the open program this session reads, newer versions others committed with their messages, and who is committing right now.',
+    description: 'Show the open programs: which version of each this session reads, newer versions others committed with their messages, and who is committing right now.',
     inputSchema: { type: 'object', properties: {} },
     async call() {
+      if (known.size === 0) return 'No program is open.';
+      const pathnames = Array.from(known.keys());
+      const restarted = session === null || isDead(session);
+      await ensureSession(known.get(pathnames[0]));
+      if (restarted) {
+        for (const pathname of pathnames) await operation({ op: 'open', path: pathname });
+      }
       return operation({ op: 'status' });
     },
   },
 
   ghidra_close: {
-    description: 'Close the session.',
-    inputSchema: { type: 'object', properties: {} },
-    async call() {
+    description:
+      'Close one program, or without `program` the whole session with every program in it. ' +
+      'Subagents share the session: a subagent that is done closes nothing, or only a program no other agent uses.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        program: { type: 'string', description: 'Close only this program.' },
+      },
+    },
+    async call({ program = null }) {
+      if (program !== null) {
+        const pathname = resolveKnown(program);
+        const text = session === null || isDead(session)
+          ? `Closed ${pathname}.`
+          : await operation({ op: 'close_program', path: pathname });
+        known.delete(pathname);
+        return text;
+      }
+      known.clear();
       if (session === null) return 'No open session.';
+      if (isDead(session)) {
+        await buryDeadSession();
+        return 'Session closed.';
+      }
       const problem = await closeSession(session);
       session = null;
       return problem === null ? 'Session closed.' : problem;
@@ -879,6 +1020,22 @@ async function handle(message) {
 let buffered = '';
 let calls = Promise.resolve();
 
+const handleSafely = async (message) => {
+  try {
+    await handle(message);
+  }
+  catch (err) {
+    console.error(`[ghidra.js mcp] ${err.stack || err}`);
+    if (message.id !== undefined) send({ id: message.id, error: { code: -32603, message: String(err.message || err) } });
+  }
+};
+
+// This process going away takes every ghidra_* tool from the agent until it
+// reconnects by hand, so nothing unexpected ends it.
+process.on('uncaughtException', (err) => console.error(`[ghidra.js mcp] ${err.stack || err}`));
+process.on('unhandledRejection', (err) => console.error(`[ghidra.js mcp] ${(err && err.stack) || err}`));
+process.stdout.on('error', () => process.exit(0));
+
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buffered += chunk;
@@ -895,7 +1052,10 @@ process.stdin.on('data', (chunk) => {
       send({ id: null, error: { code: -32700, message: 'Parse error' } });
       continue;
     }
-    calls = calls.then(() => handle(message));
+    // Only tool calls wait for each other: a ping must be answered while an
+    // import runs, or the client takes this server for dead.
+    if (message.method === 'tools/call') calls = calls.then(() => handleSafely(message));
+    else handleSafely(message);
   }
 });
 

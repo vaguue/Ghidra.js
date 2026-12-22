@@ -42,13 +42,15 @@ one, or a `ghidra://` repository on a Ghidra Server.
    `--no-analysis` as needed): you are notified when the analysis is done, and can keep
    working meanwhile. In a local project close the session (`ghidra_close`) first, since a
    local project can be open in one process only.
-2. `ghidra_eval` as many times as needed. The same globals as in a script are there.
+   Several programs of one project can be open at once.
+2. `ghidra_eval` as many times as needed, with `program` naming the one to work on: it is
+   `currentProgram` for that call. The same globals as in a script are there.
    - A single expression is returned as is: `currentProgram.getName()`.
    - Anything else is the body of an async function: use `return` and `await`.
    - `const`/`let` do not survive the call. Keep what later calls need on `$`, for example
      `$.decomp` for an opened `DecompInterface`. `$._` holds the last result.
    - Each call is one transaction, rolled back if it throws. Do not call
-     `startTransaction` yourself.
+     `startTransaction` or `save` yourself.
    - Return small, filtered results: names, counts, one function's code. Never dump every
      function or the whole listing.
    - TypeScript works, and is preferred for code worth keeping.
@@ -56,6 +58,20 @@ one, or a `ghidra://` repository on a Ghidra Server.
    ("name the config parser", "type the header struct"). The code then runs on the latest
    version and the change is committed. After a commit the program is reopened and `$`
    is cleared: create the decompiler and other helpers again.
+
+### Subagents and failures
+
+Subagents of one Claude Code share the session, and their calls run one at a time.
+
+- Every call names its program, so agents can work on different programs side by side.
+  Each program has its own `$`; agents on the same program share it, so use distinct names
+  (`$.agent1_decomp`) and expect it to be cleared by anyone's commit.
+- A subagent that is done does not call `ghidra_close`: that would close everyone's
+  programs. With `program` it closes only that one.
+- If Ghidra dies or the server connection drops, make the next call as usual: it starts
+  Ghidra again or reconnects, reopens the program and says that `$` is empty. Only when an
+  answer says that a commit may or may not have gone in, look at `ghidra_status` before
+  running it again.
 
 ### Saved scripts
 

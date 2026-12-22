@@ -1,7 +1,11 @@
 // Runs inside Ghidra: analyzeHeadless <project or ghidra:// URL> -postScript
-// session.js <socket>, with no -import and no -process, so the script gets the
+// session.js <socket> <checkout file>, with no -import and no -process, so the script gets the
 // project and no program. Code sent over the local socket runs with state kept
 // on `$` between calls.
+//
+// Several programs can be open at once. Every request names its program, which
+// becomes currentProgram for that request only: agents sharing this session
+// cannot switch the program under each other. Requests run one at a time.
 //
 // On a Ghidra Server repository the program is read at its latest version
 // without a checkout. A call with a commit message takes an exclusive checkout
@@ -17,6 +21,7 @@ const vm = require('vm');
 
 const MAX_TEXT = 40000;
 const RETRY_MS = 500;
+const RECONNECT_MS = 30000;
 
 const monitor = currentAPI.getMonitor();
 const project = currentAPI.getState().getProject();
@@ -25,13 +30,18 @@ const isShared = project.getRepository() !== null;
 
 const javaConsole = console;
 const output = [];
-const $ = {};
 const consumer = new (JavaHelper.getClass('java.lang.Object'))();
 
-let file = null;
-let program = null;
-let viewVersion = null;
-let running = 0;
+// path -> { path, file, program, viewVersion, state ($), running }. A slot
+// whose program is null was open and is opened again when it is next used.
+const slots = new Map();
+
+// The slot of the request being handled.
+let slot = null;
+
+// Set from the moment an exclusive checkout is granted until it has ended, so
+// it can be given back if the connection or this process dies in between.
+const checkoutFile = ARGV[1];
 
 const capture = (stream) => (...args) => {
   const line = util.format(...args);
@@ -89,41 +99,57 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---- programs ----
 
-const onServer = () => isShared && file.isVersioned();
+const onServer = () => isShared;
+
+// A connection lost during a checkout leaves the temporary project of this
+// process with a private copy in place of the server's file. Ghidra's own way
+// to drop it, DomainFile.delete(), removes the server's file with its history
+// if the state is not what it seemed, so the process is replaced instead.
+class NeedsRestart extends Error {}
 
 const describeVersion = (version) =>
   `v${version.getVersion()} by ${version.getUser()}: ${version.getComment() || '(no message)'}`;
 
 const versionsAfter = (base) =>
-  Array.from(file.getVersionHistory())
+  Array.from(slot.file.getVersionHistory())
     .filter((version) => version.getVersion() > base)
     .map(describeVersion);
 
 const clearState = () => {
-  for (const key of Object.keys($)) delete $[key];
+  for (const key of Object.keys(slot.state)) delete slot.state[key];
+};
+
+const makeCurrent = (program) => {
+  globalThis.currentProgram = program;
+  currentAPI.set(new GhidraState(null, project, program, null, null, null), monitor, null);
 };
 
 const attach = (opened) => {
-  program = opened;
-  globalThis.currentProgram = opened;
-  currentAPI.set(new GhidraState(null, project, opened, null, null, null), monitor, null);
+  slot.program = opened;
+  makeCurrent(opened);
 };
 
 const release = () => {
-  if (program !== null) {
-    if (program.isChanged() && program.canSave()) {
-      program.save('ghidra.js session', monitor);
-    }
-    program.release(consumer);
-  }
-  program = null;
+  const { program } = slot;
+  slot.program = null;
   globalThis.currentProgram = null;
+  if (program !== null) {
+    try {
+      if (program.isChanged() && program.canSave()) {
+        program.save('ghidra.js session', monitor);
+      }
+    }
+    finally {
+      program.release(consumer);
+    }
+  }
 };
 
 // On a server: the latest version, read-only, with no checkout. Locally: the
 // program for writing (a versioned local file is checked out, which is always
 // exclusive in a local project).
 const openView = () => {
+  const { file } = slot;
   if (isShared) {
     project.getProjectData().refresh(false);
   }
@@ -131,53 +157,79 @@ const openView = () => {
     file.checkout(true, monitor);
   }
   attach(file.getDomainObject(consumer, true, false, monitor));
-  viewVersion = file.isVersioned() ? file.getLatestVersion() : null;
+  slot.viewVersion = file.isVersioned() ? file.getLatestVersion() : null;
 };
 
-const openFile = (pathname) => {
+const findFile = (pathname) => {
   if (isShared) {
     project.getProjectData().refresh(false);
   }
-  const domainFile = project.getProjectData().getFile(pathname);
-  if (domainFile === null) {
+  const found = project.getProjectData().getFile(pathname);
+  if (found === null) {
     throw new Error(`No file ${pathname} in the project`);
   }
-  release();
-  file = domainFile;
+  return found;
+};
+
+const busySlot = () => Array.from(slots.values()).find((other) => other.running > 0) || null;
+
+// Makes the program at this path the current one, opening it if needed.
+// Returns a note when it had been open and its state is gone.
+const select = (pathname) => {
+  const busy = busySlot();
+  if (busy !== null && busy.path !== pathname) {
+    throw new Error(`A call on ${busy.path} is still running ($.pending there), and it uses currentProgram: wait for it before working on ${pathname}.`);
+  }
+  slot = slots.get(pathname) || null;
+  if (slot !== null && slot.program !== null) {
+    makeCurrent(slot.program);
+    return null;
+  }
+  const wasOpen = slot !== null;
+  const file = findFile(pathname);
+  if (isShared && !file.isVersioned()) {
+    throw new NeedsRestart(`${pathname} is not under version control on the server, or a private copy hides it`);
+  }
+  if (slot === null) {
+    slot = { path: pathname, file, program: null, viewVersion: null, state: {}, running: 0 };
+  }
+  slot.file = file;
   openView();
   clearState();
+  slots.set(pathname, slot);
+  return wasOpen ? `${pathname} was reopened: $ is empty.` : null;
 };
 
 const statusLines = () => {
   const lines = [];
-  if (!file.isVersioned()) {
+  if (!slot.file.isVersioned()) {
     lines.push('version control: none yet (the first commit adds the file)');
     return lines;
   }
   if (onServer()) {
-    lines.push(`reading: v${viewVersion} (latest v${file.getLatestVersion()})`);
-    const newer = versionsAfter(viewVersion);
+    lines.push(`reading: v${slot.viewVersion} (latest v${slot.file.getLatestVersion()})`);
+    const newer = versionsAfter(slot.viewVersion);
     if (newer.length > 0) {
       lines.push(`newer versions: ${newer.join(' | ')}`);
     }
-    const holders = Array.from(file.getCheckouts()).map((checkout) => String(checkout.getUser()));
+    const holders = Array.from(slot.file.getCheckouts()).map((checkout) => String(checkout.getUser()));
     if (holders.length > 0) {
       lines.push(`being changed right now by: ${holders.join(', ')}`);
     }
   }
   else {
-    lines.push(`version: v${file.getVersion()} (latest v${file.getLatestVersion()})`);
+    lines.push(`version: v${slot.file.getVersion()} (latest v${slot.file.getLatestVersion()})`);
   }
   return lines;
 };
 
 const summary = () => [
-  `program: ${file.getPathname()}`,
-  `format: ${program.getExecutableFormat()}`,
-  `language: ${program.getLanguageID().getIdAsString()}`,
-  `compiler: ${program.getCompilerSpec().getCompilerSpecID().getIdAsString()}`,
-  `image base: ${program.getImageBase()}`,
-  `functions: ${program.getFunctionManager().getFunctionCount()}`,
+  `program: ${slot.file.getPathname()}`,
+  `format: ${slot.program.getExecutableFormat()}`,
+  `language: ${slot.program.getLanguageID().getIdAsString()}`,
+  `compiler: ${slot.program.getCompilerSpec().getCompilerSpecID().getIdAsString()}`,
+  `image base: ${slot.program.getImageBase()}`,
+  `functions: ${slot.program.getFunctionManager().getFunctionCount()}`,
 ].concat(statusLines()).join('\n');
 
 // ---- running code ----
@@ -201,19 +253,20 @@ const compile = (code) => {
 // Runs fn in one transaction on the open program. keep(modified, ok) decides
 // whether its changes stay.
 const inTransaction = (fn, keep) => {
-  const target = program;
+  const owner = slot;
+  const target = slot.program;
   const before = target.getModificationNumber();
   const id = target.startTransaction('ghidra.js session');
-  running += 1;
+  owner.running += 1;
   const finish = (ok) => {
-    running -= 1;
+    owner.running -= 1;
     const modified = target.getModificationNumber() !== before;
     const kept = keep(modified, ok);
     target.endTransaction(id, kept);
     return { modified, kept };
   };
   return Promise.resolve()
-    .then(() => fn($))
+    .then(() => fn(owner.state))
     .then((value) => ({ value, ...finish(true) }), (error) => ({ error, ...finish(false) }));
 };
 
@@ -222,15 +275,15 @@ const reply = (fields) => ({ ...fields, output: takeOutput() });
 const failure = (error, note) => reply({ ok: false, error: `${describeError(error)}${note ? `\n(${note})` : ''}` });
 
 const success = (value, notes = []) => {
-  $._ = value;
+  slot.state._ = value;
   return reply({ ok: true, result: truncate(show(value)), notes });
 };
 
 const stalenessNote = () => {
   if (!onServer()) return [];
-  const newer = versionsAfter(viewVersion);
+  const newer = versionsAfter(slot.viewVersion);
   if (newer.length === 0) return [];
-  return [`This ran on v${viewVersion}; newer: ${newer.join(' | ')}. Call ghidra_open again to read them; calls with a commit always run on the latest version.`];
+  return [`This ran on v${slot.viewVersion}; newer: ${newer.join(' | ')}. Call ghidra_open again to read them; calls with a commit always run on the latest version.`];
 };
 
 const runWithoutCommit = async (fn, timeout) => {
@@ -245,18 +298,25 @@ const runWithoutCommit = async (fn, timeout) => {
   clearTimeout(timer);
 
   if (outcome === null) {
-    $.pending = work.then(({ value, error }) => {
+    slot.state.pending = work.then(({ value, error }) => {
       if (error !== undefined) throw error;
       return value;
     });
-    $.pending.catch(() => {});
+    slot.state.pending.catch(() => {});
     return reply({
       ok: true,
       result: `Still running after ${timeout} ms. The promise is kept in $.pending: await it in a later call.`,
     });
   }
   if (outcome.error !== undefined) {
-    return failure(outcome.error, outcome.modified ? 'its changes were rolled back' : null);
+    const saving = discard && /read-only/i.test(String(outcome.error));
+    return failure(outcome.error, saving
+      ? 'the program is read at the latest server version: do not call save(), pass commit with a message instead'
+      : outcome.modified ? 'its changes were rolled back' : null);
+  }
+  // Saved right away, so it survives if this process dies.
+  if (!discard && outcome.modified && slot.running === 0 && slot.program.canSave()) {
+    slot.program.save('ghidra.js session', monitor);
   }
   const notes = stalenessNote();
   if (discard && outcome.modified) {
@@ -266,19 +326,37 @@ const runWithoutCommit = async (fn, timeout) => {
 };
 
 const checkoutHolders = () =>
-  Array.from(file.getCheckouts()).map((checkout) => String(checkout.getUser())).join(', ') || 'someone';
+  Array.from(slot.file.getCheckouts()).map((checkout) => String(checkout.getUser())).join(', ') || 'someone';
+
+let held = null;
+
+const forgetCheckout = () => {
+  held = null;
+  fs.rmSync(checkoutFile, { force: true });
+};
+
+// Ends a checkout this session took and could not end, because the connection
+// or the process died: the server would keep it and refuse everyone else.
+const endLeftoverCheckout = ({ path: pathname, checkout: id }) => {
+  const file = findFile(pathname);
+  const left = Array.from(file.getCheckouts()).some((each) => String(each.getCheckoutId()) === id);
+  if (left) file.terminateCheckout(BigInt(id));
+  return left;
+};
 
 // An exclusive checkout is granted to one client at a time; anyone else is
 // refused at once, so the call retries until the holder checks in.
 const acquire = async (waitMs) => {
   const started = Date.now();
   for (;;) {
-    if (file.checkout(true, monitor)) {
+    if (slot.file.checkout(true, monitor)) {
+      held = { path: slot.path, checkout: String(slot.file.getCheckoutStatus().getCheckoutId()) };
+      fs.writeFileSync(checkoutFile, JSON.stringify(held));
       return Date.now() - started;
     }
     if (Date.now() - started > waitMs) {
       throw new Error(
-        `${file.getPathname()} is being changed by ${checkoutHolders()} and was still busy after ${Math.round(waitMs / 1000)} s. ` +
+        `${slot.file.getPathname()} is being changed by ${checkoutHolders()} and was still busy after ${Math.round(waitMs / 1000)} s. ` +
         'Nothing was run or committed; try again.'
       );
     }
@@ -292,39 +370,58 @@ const checkinHandler = (message, keepCheckedOut) => ({
   createKeepFile: () => false,
 });
 
+// The check-in whose outcome is not known yet: { path, version, message, value }.
+// If the connection drops around it, the version history tells whether it went
+// in; running the code again without looking could commit it twice.
+let unconfirmed = null;
+
+const REOPENED = 'The program was reopened at the latest version: $ is cleared.';
+
 const commitOnServer = async (fn, message, waitMs) => {
   const waited = await acquire(waitMs);
-  const notes = waited > 1000 ? [`Waited ${Math.round(waited / 1000)} s for ${file.getPathname()} to be free.`] : [];
+  const notes = waited > 1000 ? [`Waited ${Math.round(waited / 1000)} s for ${slot.path} to be free.`] : [];
+  let answer;
   let checkedIn = false;
   try {
     release();
-    attach(file.getDomainObject(consumer, true, false, monitor));
-    const base = file.getVersion();
+    attach(slot.file.getDomainObject(consumer, true, false, monitor));
+    const base = slot.file.getVersion();
     const outcome = await inTransaction(fn, (modified, ok) => ok);
     if (outcome.error !== undefined) {
-      return failure(outcome.error, 'rolled back, nothing committed');
+      answer = failure(outcome.error, 'rolled back, nothing committed');
     }
-    if (!outcome.modified) {
+    else if (!outcome.modified) {
       notes.push('Nothing changed, so nothing was committed.');
-      return success(outcome.value, notes);
+      answer = success(outcome.value, notes);
     }
-    program.save(message, monitor);
-    release();
-    file.checkin(checkinHandler(message, false), true, monitor);
-    checkedIn = true;
-    notes.push(`Committed v${file.getLatestVersion()} on top of v${base}: ${message}`);
-    return success(outcome.value, notes);
+    else {
+      const value = truncate(show(outcome.value));
+      slot.program.save(message, monitor);
+      release();
+      unconfirmed = { path: slot.path, version: base + 1, message, value };
+      slot.file.checkin(checkinHandler(message, false), true, monitor);
+      checkedIn = true;
+      forgetCheckout();
+      notes.push(`Committed v${base + 1} on top of v${base}: ${message}`);
+      answer = reply({ ok: true, result: value, notes });
+    }
   }
   finally {
-    if (!checkedIn && file.isCheckedOut()) {
-      release();
-      file.undoCheckout(false);
+    if (!checkedIn) {
+      // Drops the changes with the checkout, so nothing is saved first.
+      if (slot.program !== null) {
+        slot.program.release(consumer);
+        slot.program = null;
+      }
+      if (slot.file.isCheckedOut()) slot.file.undoCheckout(false);
+      forgetCheckout();
     }
-    release();
-    openView();
-    clearState();
-    notes.push('The program was reopened at the latest version: $ is cleared.');
   }
+  openView();
+  clearState();
+  unconfirmed = null;
+  answer.notes = [...(answer.notes || []), REOPENED];
+  return answer;
 };
 
 const commitLocally = async (fn, message) => {
@@ -333,14 +430,14 @@ const commitLocally = async (fn, message) => {
     return failure(outcome.error, 'rolled back, nothing committed');
   }
   const notes = [];
-  program.save(message, monitor);
-  if (!file.isVersioned()) {
+  slot.program.save(message, monitor);
+  if (!slot.file.isVersioned()) {
     release();
-    file.addToVersionControl(message, true, monitor);
+    slot.file.addToVersionControl(message, true, monitor);
   }
-  else if (file.modifiedSinceCheckout()) {
+  else if (slot.file.modifiedSinceCheckout()) {
     release();
-    file.checkin(checkinHandler(message, true), true, monitor);
+    slot.file.checkin(checkinHandler(message, true), true, monitor);
   }
   else {
     notes.push('Nothing to commit.');
@@ -350,14 +447,11 @@ const commitLocally = async (fn, message) => {
   // copy, so it was released and is opened again.
   openView();
   clearState();
-  notes.push(`Committed v${file.getLatestVersion()}: ${message}`, 'The program was reopened: $ is cleared.');
+  notes.push(`Committed v${slot.file.getLatestVersion()}: ${message}`, 'The program was reopened: $ is cleared.');
   return success(outcome.value, notes);
 };
 
 const evaluate = async ({ code, argv = [], commit = null, timeout = 60000, wait = 120000 }) => {
-  if (program === null) {
-    return reply({ ok: false, error: 'No program is open: call ghidra_open first.' });
-  }
   if (commit !== null && String(commit).trim().length === 0) {
     return reply({ ok: false, error: 'commit needs a message describing the change' });
   }
@@ -373,7 +467,7 @@ const evaluate = async ({ code, argv = [], commit = null, timeout = 60000, wait 
   if (commit === null) {
     return runWithoutCommit(fn, timeout);
   }
-  if (running > 0) {
+  if (slot.running > 0) {
     return reply({ ok: false, error: 'A call is still running ($.pending): wait for it before committing.' });
   }
   try {
@@ -387,9 +481,18 @@ const evaluate = async ({ code, argv = [], commit = null, timeout = 60000, wait 
 // ---- the socket ----
 
 const operations = {
+  // A program that is already open and current stays as it is, with its $:
+  // another agent may be using it.
   open: ({ path: pathname }) => {
-    if (running > 0) throw new Error('A call is still running ($.pending): wait for it first.');
-    openFile(pathname);
+    const wasOpen = slots.has(pathname) && slots.get(pathname).program !== null;
+    select(pathname);
+    if (wasOpen && isShared) project.getProjectData().refresh(false);
+    if (wasOpen && onServer() && slot.file.getLatestVersion() > slot.viewVersion) {
+      if (slot.running > 0) throw new Error('A call is still running ($.pending): wait for it first.');
+      release();
+      openView();
+      clearState();
+    }
     return summary();
   },
   exists: ({ path: pathname }) => {
@@ -397,9 +500,31 @@ const operations = {
     return project.getProjectData().getFile(pathname) === null ? 'no' : 'yes';
   },
   status: () => {
-    if (program === null) return 'No program is open.';
+    if (slots.size === 0) return 'No program is open.';
     if (isShared) project.getProjectData().refresh(false);
-    return [`program: ${file.getPathname()}`].concat(statusLines()).join('\n');
+    return Array.from(slots.values()).map((each) => {
+      try {
+        if (each.program === null) select(each.path);
+      }
+      catch (err) {
+        return `program: ${each.path}\nnot open: ${err.message}`;
+      }
+      slot = each;
+      return [`program: ${each.path}`].concat(statusLines()).join('\n');
+    }).join('\n\n');
+  },
+  close_program: ({ path: pathname }) => {
+    if (!slots.has(pathname)) return `${pathname} is not open.`;
+    slot = slots.get(pathname);
+    if (slot.running > 0) throw new Error('A call is still running ($.pending): wait for it first.');
+    release();
+    slots.delete(pathname);
+    return `Closed ${pathname}.`;
+  },
+  end_checkout: (leftover) => (endLeftoverCheckout(leftover) ? 'ended' : 'none left'),
+  busy: () => {
+    const busy = busySlot();
+    return busy === null ? '' : busy.path;
   },
 };
 
@@ -427,10 +552,29 @@ const authenticate = ({ user, password }) => {
 // them in error messages ("... failed with error message java.rmi....").
 const CONNECTION_LOST = /java\.rmi\.(NoSuchObjectException|ConnectException|ConnectIOException)|NotConnectedException/;
 
+// Connects again, for a while: a network that just came back, or a server that
+// is restarting, often needs some seconds.
+const connectAgain = async (repository) => {
+  const deadline = Date.now() + RECONNECT_MS;
+  for (;;) {
+    let problem;
+    try {
+      repository.connect();
+      if (repository.isConnected()) return;
+      problem = new Error('not connected');
+    }
+    catch (err) {
+      problem = err;
+    }
+    if (Date.now() > deadline || /Unauthorized|denied|LoginException/i.test(String(problem.message))) throw problem;
+    await sleep(2000);
+  }
+};
+
 // A dropped connection leaves the project without its repository files and
-// the open program with dead remote handles, so after connecting again the
-// file is looked up again and the program reopened.
-const reconnectIfNeeded = (force) => {
+// the open programs with dead remote handles, so they are let go here and
+// looked up and opened again when they are next used.
+const reconnectIfNeeded = async (force) => {
   if (!isShared) return null;
   const repository = project.getRepository();
   if (!force && repository.isConnected() && !repository.hadUnexpectedDisconnect()) return null;
@@ -441,68 +585,89 @@ const reconnectIfNeeded = (force) => {
     catch (err) {
     }
   }
-  repository.connect();
+  await connectAgain(repository);
   project.getProjectData().refresh(false);
-  if (file !== null) {
-    const pathname = file.getPathname();
+  for (const each of slots.values()) {
     try {
-      if (program !== null) program.release(consumer);
+      if (each.program !== null) each.program.release(consumer);
     }
     catch (err) {
     }
-    program = null;
-    globalThis.currentProgram = null;
-    const fresh = project.getProjectData().getFile(pathname);
-    if (fresh === null) {
-      file = null;
-      throw new Error(`Reconnected to the Ghidra Server, but ${pathname} is no longer in the repository`);
-    }
-    file = fresh;
-    openView();
-    clearState();
-    return `The connection to the Ghidra Server had dropped. Reconnected and reopened ${pathname} at v${viewVersion}: $ is cleared.`;
+    each.program = null;
   }
-  return 'The connection to the Ghidra Server had dropped. Reconnected.';
+  globalThis.currentProgram = null;
+  return 'The connection to the Ghidra Server had dropped and was restored.';
+};
+
+// After a drop around a check-in: the answer if that version went in.
+const confirmCommit = () => {
+  if (unconfirmed === null) return null;
+  const { path: pathname, version, message, value } = unconfirmed;
+  unconfirmed = null;
+  const me = String(project.getRepository().getUser().getName());
+  const landed = Array.from(findFile(pathname).getVersionHistory()).some((each) =>
+    each.getVersion() === version && String(each.getUser()) === me && String(each.getComment()) === message);
+  if (!landed) return null;
+  return reply({
+    ok: true,
+    result: value,
+    notes: [`Committed v${version}: ${message}`, 'The connection dropped during the check-in; the version history shows that it went in. $ is cleared.'],
+  });
 };
 
 const run = async (request) => {
-  if (request.code !== undefined) {
-    return evaluate(request);
-  }
-  const operation = operations[request.op];
-  if (!operation) {
-    return { ok: false, error: `Unknown operation ${request.op}` };
-  }
   try {
+    if (request.code !== undefined) {
+      const note = select(request.path);
+      const answer = await evaluate(request);
+      if (note !== null) answer.notes = [note, ...(answer.notes || [])];
+      return answer;
+    }
+    const operation = operations[request.op];
+    if (!operation) return { ok: false, error: `Unknown operation ${request.op}` };
     return reply({ ok: true, result: operation(request) });
   }
   catch (err) {
+    if (err instanceof NeedsRestart) return replaceProcess(err.message);
     return failure(err);
   }
 };
+
+// Asks plugin/mcp.js for a new Ghidra process and to send the request again.
+const replaceProcess = (why) => ({ ok: false, error: why, output: takeOutput(), restart: true, rerun: true });
 
 const handle = async (request) => {
   if (request.op === 'auth') {
     return { ok: true, result: authenticate(request) };
   }
+  unconfirmed = null;
   let note = null;
   try {
-    note = reconnectIfNeeded(false);
+    note = await reconnectIfNeeded(false);
   }
   catch (err) {
     return failure(err, 'the Ghidra Server could not be reached; nothing was run, try again once it is back');
   }
+  if (held !== null) return replaceProcess('The connection dropped during an earlier commit');
   let answer = await run(request);
   // The drop may only show when a call fails: connect again and run it once
-  // more (a failed call changed nothing).
-  if (!answer.ok && isShared && CONNECTION_LOST.test(String(answer.error))) {
+  // more, unless it was a commit that did go in.
+  if (!answer.ok && isShared && (CONNECTION_LOST.test(String(answer.error)) || !project.getRepository().isConnected())) {
+    const committing = unconfirmed;
     try {
-      note = reconnectIfNeeded(true);
+      note = await reconnectIfNeeded(true);
+      answer = confirmCommit();
+      if (held !== null) {
+        return answer === null ? replaceProcess('The connection dropped during the commit') : { ...answer, restart: true };
+      }
+      if (answer === null) answer = await run(request);
     }
     catch (err) {
-      return failure(err, 'the connection to the Ghidra Server was lost and could not be restored; nothing was committed');
+      return failure(err, committing === null
+        ? 'the connection to the Ghidra Server was lost and could not be restored; nothing was committed'
+        : `the connection to the Ghidra Server was lost during the check-in of v${committing.version} and could not be restored: ` +
+          'it may or may not have gone in. Look at the versions with ghidra_status before running this again');
     }
-    answer = await run(request);
   }
   if (note !== null) {
     answer.notes = [note, ...(answer.notes || [])];
@@ -524,15 +689,20 @@ const server = net.createServer((socket) => {
   socket.setEncoding('utf8');
 
   const shutdown = () => {
-    try {
-      release();
+    for (const each of slots.values()) {
+      slot = each;
+      try {
+        release();
+      }
+      catch (err) {
+        javaConsole.error(`[ghidra.js session] closing ${each.path} failed: ${err}`);
+      }
     }
-    catch (err) {
-      javaConsole.error(`[ghidra.js session] closing the program failed: ${err}`);
-    }
+    slots.clear();
     server.close();
   };
 
+  socket.on('error', () => {});
   socket.on('close', () => {
     queue = queue.then(shutdown);
   });
@@ -552,7 +722,13 @@ const server = net.createServer((socket) => {
           socket.end(JSON.stringify({ id: request.id, ok: true, result: 'closed' }) + '\n');
           return;
         }
-        const answer = await handle(request);
+        let answer;
+        try {
+          answer = await handle(request);
+        }
+        catch (err) {
+          answer = failure(err);
+        }
         socket.write(JSON.stringify({ id: request.id, ...answer }) + '\n');
       });
     }
