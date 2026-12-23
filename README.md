@@ -8,47 +8,21 @@
 ## Overview
 This project integrates JavaScript into the Ghidra reverse-engineering framework using the [Javet](https://github.com/caoccao/Javet) library. For more details about the choice of the library, see the [Library Choice](#library-choice) section.
 
-## Use with AI coding agents
-Ghidra.js ships an [Agent Skill](https://agentskills.io/) that teaches AI coding agents (Claude Code, Cursor, Codex, and [many more](https://github.com/vercel-labs/skills)) how to write and run Ghidra.js scripts:
-
-```bash
-npx skills add vaguue/Ghidra.js
-```
-
-Then just ask your agent to analyze a binary, and it will know how to import it and run scripts against it. There's a bunch of similar skills and tools out there, but this one lets the agent to code in JavaScript. 
-
-### Claude Code plugin
-In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra starts once, keeps the program open, and the agent runs JavaScript against it call after call, with its variables kept in between. Each call takes milliseconds instead of a Ghidra start.
-
-```
-/plugin install ghidra-js --marketplace vaguue/Ghidra.js
-```
-
-It needs Ghidra and Node.js. If Ghidra does not have the Ghidra.js extension yet, the plugin installs it from the latest release the first time it opens a program: the build for your Ghidra version if the release has one, the newest build for your platform otherwise (Ghidra usually runs extensions built for another version). An extension you installed yourself is left as it is. Set `GHIDRAJS_EXTENSION_ZIP` to a downloaded release zip to install from a file instead. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
-
-- `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
-- `ghidra_eval` runs TypeScript or JavaScript against an opened program, named in each call: subagents share the session, and can work on different programs without switching them under each other. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
-- `ghidra_scripts` lists the saved scripts with their descriptions and arguments; `ghidra_run` runs one with arguments in `ARGV`. The same files run with `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
-- `ghidra_docs` shows the javadoc of a Ghidra class or method from the installed Ghidra, like `npx ghidra.js docs`; it needs no session.
-- `ghidra_status` shows the open programs and newer versions others committed.
-- `ghidra_close` closes one program, or the whole session.
-
-If Ghidra dies, or the connection to a Ghidra Server drops, the next call starts it again or reconnects and reopens the program. A commit interrupted by a dropped connection is looked up in the version history before it is run again, so it does not go in twice. The log of a Ghidra that died is kept in the temporary directory as `ghidrajs-died-<time>.log`.
-
-The plugin also puts a `ghidra-import <file>` command on the agent's PATH. The agent runs it in the background for a large binary and is told when the analysis is done. TypeScript needs Node.js 22.13 or later; the plugin strips the types with Node's own `stripTypeScriptTypes`.
-
-On a Ghidra Server, start each agent with its own user in its environment:
-
-```bash
-GHIDRA_SERVER_USER=agent-1 GHIDRA_SERVER_PASSWORD_FILE=~/.ghidra/agent-1.pw claude
-```
-
-`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Agents read the latest version at the same time. A `ghidra_eval` call with `commit` checks the program out exclusively, runs on the latest version, checks in and ends the checkout, as `ghidra.js run` does; when another agent is committing at that moment it retries until the program is free. If an agent dies while holding the program, the server drops its checkout once the connection is gone. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
-
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed
 - Supported platforms: Windows (x86_64), Linux (x86_64), MacOS (x86_64 or arm64)
 - (Optional) npm installed
+
+## Using with Claude Code
+In Claude Code, the plugin adds a live Ghidra session that brings a major speed up to your agent, since it doesn't reopen a ghidra session on each call.
+
+```bash
+claude plugin install ghidra-js --marketplace vaguue/Ghidra.js
+```
+
+Then just ask your agent to analyze a binary, and it will know how to import it and run scripts against it. There's a bunch of similar skills and tools out there, but this one lets the agent code in JavaScript. 
+
+*The Ghidra.js extension is installed automatically if you don't have it*. For a Ghidra Server, set `GHIDRA_SERVER_USER` and `GHIDRA_SERVER_PASSWORD` before starting Claude Code.
 
 ## Getting Started
 You can download the .zip archive for your platform from the Releases section. Then open your Ghidra installation, go to `File -> Install Extensions`, click the `+` symbol, and select the downloaded archive. The extension will be active in the next Ghidra launch. Alternatively, you can install via npm, ensuring Ghidra's installation folder is in your PATH (the folder containing the `ghidraRun` script). For example:
@@ -56,6 +30,13 @@ You can download the .zip archive for your platform from the Releases section. T
 ```bash
 export PATH="$PATH:/path/to/your/Ghidra"
 npm install -g ghidra.js
+```
+
+## Agent Skill
+Ghidra.js ships an [Agent Skill](https://agentskills.io/) that teaches agents how to write and run Ghidra.js scripts, *installing the Claude Code plugin ships it automatically*:
+
+```bash
+npx skills add vaguue/Ghidra.js
 ```
 
 ## Command-Line Interface
@@ -146,7 +127,7 @@ const id = currentProgram.startTransaction('Hello world comment');
 const functionManager = currentProgram.getFunctionManager();
 
 const symbols = currentProgram.getSymbolTable().getGlobalSymbols('main')
-if (symbols) {
+if (symbols.length) {
   const [mainSymbol] = symbols;
   const main = functionManager.getFunctionAt(mainSymbol.getAddress());
   main.setComment('Hello world from JavaScript');
