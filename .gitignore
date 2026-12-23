@@ -4,6 +4,7 @@
 .pydevproject
 .settings/
 bin/
+!/bin/
 build/
 dist/
 doc/

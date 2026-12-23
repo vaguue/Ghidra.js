@@ -17,6 +17,34 @@ npx skills add vaguue/Ghidra.js
 
 Then just ask your agent to analyze a binary, and it will know how to import it and run scripts against it. There's a bunch of similar skills and tools out there, but this one lets the agent to code in JavaScript. 
 
+### Claude Code plugin
+In Claude Code, the plugin adds a live Ghidra session to the skill: Ghidra starts once, keeps the program open, and the agent runs JavaScript against it call after call, with its variables kept in between. Each call takes milliseconds instead of a Ghidra start.
+
+```
+/plugin install ghidra-js --marketplace vaguue/Ghidra.js
+```
+
+It needs Ghidra and Node.js. If Ghidra does not have the Ghidra.js extension yet, the plugin installs it from the latest release the first time it opens a program: the build for your Ghidra version if the release has one, the newest build for your platform otherwise (Ghidra usually runs extensions built for another version). An extension you installed yourself is left as it is. Set `GHIDRAJS_EXTENSION_ZIP` to a downloaded release zip to install from a file instead. The session uses the same project as the `ghidra.js` CLI, local or a `ghidra://` repository. Its tools:
+
+- `ghidra_open` opens a program, importing and analyzing it first if it is a new file.
+- `ghidra_eval` runs TypeScript or JavaScript against an opened program, named in each call: subagents share the session, and can work on different programs without switching them under each other. With `commit: "message"` the changes it makes are committed with that message. With `save_as`, `description` and `usage`, code that ran is saved as `ghidra_scripts/<name>.ts` (in the directory Claude Code runs in) with Ghidra's script header.
+- `ghidra_scripts` lists the saved scripts with their descriptions and arguments; `ghidra_run` runs one with arguments in `ARGV`. The same files run with `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
+- `ghidra_docs` shows the javadoc of a Ghidra class or method from the installed Ghidra, like `npx ghidra.js docs`; it needs no session.
+- `ghidra_status` shows the open programs and newer versions others committed.
+- `ghidra_close` closes one program, or the whole session.
+
+If Ghidra dies, or the connection to a Ghidra Server drops, the next call starts it again or reconnects and reopens the program. A commit interrupted by a dropped connection is looked up in the version history before it is run again, so it does not go in twice. The log of a Ghidra that died is kept in the temporary directory as `ghidrajs-died-<time>.log`.
+
+The plugin also puts a `ghidra-import <file>` command on the agent's PATH. The agent runs it in the background for a large binary and is told when the analysis is done. TypeScript needs Node.js 22.13 or later; the plugin strips the types with Node's own `stripTypeScriptTypes`.
+
+On a Ghidra Server, start each agent with its own user in its environment:
+
+```bash
+GHIDRA_SERVER_USER=agent-1 GHIDRA_SERVER_PASSWORD_FILE=~/.ghidra/agent-1.pw claude
+```
+
+`GHIDRA_SERVER_PASSWORD` works too; the password is written to Ghidra's standard input and is never part of a command line or a tool call. Agents read the latest version at the same time. A `ghidra_eval` call with `commit` checks the program out exclusively, runs on the latest version, checks in and ends the checkout, as `ghidra.js run` does; when another agent is committing at that moment it retries until the program is free. If an agent dies while holding the program, the server drops its checkout once the connection is gone. Agents in other MCP clients (Codex, Cursor and so on) can use the same server: configure an MCP server with the command `npx -p ghidra.js ghidra.js-mcp` and the same environment variables.
+
 ## System Requirements
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) framework installed
 - Supported platforms: Windows (x86_64), Linux (x86_64), MacOS (x86_64 or arm64)
@@ -72,6 +100,7 @@ With no configuration, `import`/`run` use a project named after the nearest `pac
 ```bash
 npm install --save-dev @types/ghidra.js
 ```
+The typings in `typings/` are generated from Ghidra itself: signatures by reflection over its jars, parameter names and descriptions from its javadoc, and Java values typed the way they reach JavaScript (a `long` is a `bigint`, a `List` an array, a `Map` a plain object; iterators work with `for...of`). `JavaHelper.getClass('<fully.qualified.Name>')` is typed with the class's static members and constructors. To regenerate them against your Ghidra, with a JDK on PATH: `npm run typings`.
 
 ### Remote / shared projects
 To work against a [Ghidra Server](https://ghidra.re/) repository, point `project` at a `ghidra://` URL and supply credentials:
@@ -82,6 +111,12 @@ npx ghidra.js import ./target.bin --commit "initial import"
 npx ghidra.js run analyze.ts target.bin
 ```
 Connection flags (`--connect <user>`, `--password`, `--keystore <path>`) are also available per-command.
+
+Without a terminal, for example from an agent, give the user and password in the environment: `GHIDRA_SERVER_USER`, and `GHIDRA_SERVER_PASSWORD` or `GHIDRA_SERVER_PASSWORD_FILE`. The password is then written to `analyzeHeadless -p` for you.
+
+`run` on a `ghidra://` project needs an exclusive checkout, which fails while someone else has the program checked out. Add `--read-only` to run a script that only reads: it needs no checkout and sees the latest checked-in version.
+
+Some Ghidra and JDK combinations (seen with Ghidra 10.4 on a recent JDK 17, not with Ghidra 12 on JDK 21) refuse a Ghidra Server's self-signed certificate with "No name matching <host> found". If you trust the server, set `GHIDRAJS_SKIP_RMI_HOSTNAME_CHECK=1`: the CLI and the plugin then start Ghidra with `-Djdk.rmi.ssl.client.enableEndpointIdentification=false` for server connections.
 
 ## Writing scripts in TypeScript inside Ghidra
 When running scripts through Ghidra's own Script Manager (not the CLI), there is no build step, so TypeScript must be compiled to JavaScript first. The [`@types/ghidra.js`](#typescript) typings work the same in either case.

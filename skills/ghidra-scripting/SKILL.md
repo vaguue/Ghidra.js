@@ -29,6 +29,85 @@ npx ghidra.js run analyze.ts target.bin -- 0x1000 verbose
 script is cheap. Changes a script makes are saved back into the project. To run inside the
 GUI instead, add the script's folder in the Script Manager and double-click it.
 
+## Live session (Claude Code plugin)
+
+When the `ghidra_*` tools are available (the `ghidra-js` Claude Code plugin), prefer them
+to `run`: Ghidra starts once and keeps the program open, so each call answers in
+milliseconds instead of seconds. The session uses the same project as the CLI: a local
+one, or a `ghidra://` repository on a Ghidra Server.
+
+1. `ghidra_open` with the binary's path. A file not yet in the project is imported and
+   auto-analyzed first, and the call waits for it. For a large binary, run
+   `ghidra-import <file>` with Bash in the background instead (`--folder <dir>`,
+   `--no-analysis` as needed): you are notified when the analysis is done, and can keep
+   working meanwhile. In a local project close the session (`ghidra_close`) first, since a
+   local project can be open in one process only.
+   Several programs of one project can be open at once.
+2. `ghidra_eval` as many times as needed, with `program` naming the one to work on: it is
+   `currentProgram` for that call. The same globals as in a script are there.
+   - A single expression is returned as is: `currentProgram.getName()`.
+   - Anything else is the body of an async function: use `return` and `await`.
+   - `const`/`let` do not survive the call. Keep what later calls need on `$`, for example
+     `$.decomp` for an opened `DecompInterface`. `$._` holds the last result.
+   - Each call is one transaction, rolled back if it throws. Do not call
+     `startTransaction` or `save` yourself.
+   - Return small, filtered results: names, counts, one function's code. Never dump every
+     function or the whole listing.
+   - TypeScript works, and is preferred for code worth keeping.
+3. To change the program, pass `commit` with a message saying what the change does
+   ("name the config parser", "type the header struct"). The code then runs on the latest
+   version and the change is committed. After a commit the program is reopened and `$`
+   is cleared: create the decompiler and other helpers again.
+
+### Subagents and failures
+
+Subagents of one Claude Code share the session, and their calls run one at a time.
+
+- Every call names its program, so agents can work on different programs side by side.
+  Each program has its own `$`; agents on the same program share it, so use distinct names
+  (`$.agent1_decomp`) and expect it to be cleared by anyone's commit.
+- A subagent that is done does not call `ghidra_close`: that would close everyone's
+  programs. With `program` it closes only that one.
+- If Ghidra dies or the server connection drops, make the next call as usual: it starts
+  Ghidra again or reconnects, reopens the program and says that `$` is empty. Only when an
+  answer says that a commit may or may not have gone in, look at `ghidra_status` before
+  running it again.
+
+### Saved scripts
+
+Code worth running again goes to `ghidra_eval` with `save_as: "<name>"`, a `description`
+(what it does and returns) and a `usage` (its arguments, or "none"). Once it ran without
+error it is saved as `ghidra_scripts/<name>.ts` in the directory Claude Code runs in, with
+Ghidra's script header. Write it to read its arguments from `ARGV` instead of hard-coding
+addresses or names.
+
+- `ghidra_scripts` lists the saved scripts, from earlier sessions too, with their
+  descriptions and arguments; check it before writing something new. With `name` it
+  returns a script's source.
+- `ghidra_run` runs one with `args` (they arrive in `ARGV`), and takes `commit` like
+  `ghidra_eval`.
+- The same file runs outside the session: `npx ghidra.js run ghidra_scripts/<name>.ts <program> -- <args>`.
+- `npx tsc -p ghidra_scripts` type-checks them against typings generated from Ghidra's own
+  classes (with `typescript` and `@types/node` installed). A Java `long` arrives as a
+  `bigint`, lists and arrays as arrays, maps as plain objects; Java iterators work with
+  `for...of`. Classes from `JavaHelper.getClass('<fully.qualified.Name>')` are typed with
+  their static members and constructors.
+
+### Ghidra Server
+
+On a Ghidra Server each agent works under its own user, taken from the environment Claude
+Code was started with (`GHIDRA_SERVER_USER`, `GHIDRA_SERVER_PASSWORD_FILE` or
+`GHIDRA_SERVER_PASSWORD`). Never ask for a password in the chat or put one in a tool call.
+
+- Reading needs no checkout, so agents read at the same time.
+- A call with `commit` takes the program for writing for the length of the call, the way
+  `ghidra.js run` does, so commits from different agents take turns: a call waits while
+  another agent's commit is in progress. Keep these calls short and do the analysis in
+  calls without `commit` first.
+- Without `commit`, changes on a server are rolled back.
+- When others committed since you opened the program, results say so; call `ghidra_open`
+  again to read their work. `ghidra_status` lists the newer versions with their messages.
+
 ## The scripting environment
 
 These globals are injected (same as Ghidra's Java `GhidraScript` state):
@@ -52,8 +131,14 @@ decompiler.openProgram(currentProgram);
 
 ## Making changes: transactions
 
-Reads need no ceremony, but **any modification** (renames, comments, data types, patches)
-must be wrapped in a Ghidra transaction, or it will throw:
+A script (Script Manager or `ghidra.js run`) already runs inside a transaction Ghidra
+opens around it, so changes (renames, comments, data types, patches) work directly and are
+kept when the script ends. Code typed into the interactive console has no such
+transaction: wrap changes there.
+
+Inside a script, never end a transaction with `commit=false`: it aborts the script's own
+transaction too, and every change the script made is discarded. To undo on failure, let
+the script throw instead.
 
 ```javascript
 const id = currentProgram.startTransaction('Rename main');
@@ -100,7 +185,8 @@ The `run` CLI bundles scripts with esbuild to an IIFE for the Javet engine, so:
 
 Do not guess Ghidra API signatures — your knowledge may be approximate for niche or newer
 classes. Look them up from the installed Ghidra's own javadoc, which matches the exact
-version in use:
+version in use: with the plugin, the `ghidra_docs` tool (`class`, optionally `method` or
+`full`); otherwise the CLI:
 
 ```bash
 npx ghidra.js docs DecompInterface              # class summary + method signatures
